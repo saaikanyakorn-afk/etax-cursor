@@ -1,0 +1,23 @@
+# Postgres สำหรับ E-Tax Center ตัวแยกบนเครื่อง (ไม่ใช่ production)
+# ดูขั้นตอนเต็มใน LOCAL-INSTANCE.md
+
+services:
+  postgres-dev:
+    image: postgres:16-alpine
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: firm
+      POSTGRES_PASSWORD: firm_dev
+      POSTGRES_DB: etax_dev
+    volumes:
+      - etax_dev_pg:/var/lib/postgresql/data
+      - ./docker/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U firm -d etax_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  etax_dev_pg:

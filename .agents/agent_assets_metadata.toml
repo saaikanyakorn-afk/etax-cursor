@@ -1,0 +1,98 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "O1FOBZCi3EV61h_PgS5r5"
+uri = "file://public/docs/google-recaptcha-setup-guide.txt"
+type = "text"
+title = "Google reCAPTCHA Setup Guide"
+
+[[outputs]]
+id = "4pzikhmnITIJq4NalhNkc"
+uri = "file://คู่มือการใช้งาน-E-Tax-Center.md"
+type = "text"
+title = "คู่มือการใช้งาน E-Tax Center (จัดลำดับใหม่)"
+
+[[outputs]]
+id = "C7rL22kl2RBQ86Oj9nc6m"
+uri = "file://attached_assets/contacts_merged_review.xlsx"
+type = "table"
+title = "รวมข้อมูลลูกค้า 3 ไฟล์ (ตรวจสอบก่อนนำเข้า)"
+
+[[outputs]]
+id = "K7O8U387NGzi8GKjWZ5tp"
+uri = "file://attached_assets/firm_clients_merged.xlsx"
+type = "table"
+title = "firm_clients_merged.xlsx — ข้อมูลลูกค้ารวม 509 ราย"
+
+[[outputs]]
+id = "Iw91q_U0FOsoM_DkNvz6r"
+uri = "file://attached_assets/test-og-preview.png"
+type = "image"
+title = "ตัวอย่าง OG Card ใบเสนอราคา (PNG)"
+
+[[outputs]]
+id = "luoZJjkI4P2h8bDz4o8W3"
+uri = "file://bundle_full_export.xlsx"
+type = "table"
+title = "ไฟล์สินค้าจัดชุดฉบับเต็ม (378 รายการ, 3 ชุด)"
+
+[[outputs]]
+id = "F3Zi6FNTcYYCqbn55xgsz"
+uri = "file://bundle_rayong_import.xlsx"
+type = "table"
+title = "สินค้าจัดชุด สาขาระยอง (38 ชุด, 85 รายการ)"
+
+[[outputs]]
+id = "CLgWy5_gmkwtX3WfXdFPQ"
+uri = "file://asset_import_etax.xlsx"
+type = "table"
+title = "ไฟล์นำเข้าทรัพย์สิน E-Tax (248 รายการ + ค่าเสื่อมสะสม)"
+
+[[outputs]]
+id = "b32QmwaVaZ1kb_GvXc4_Q"
+uri = "file://attached_assets/import_contacts_ETaxCenter.xlsx"
+type = "table"
+title = "คู่ค้า (แก้เลขภาษี 13 หลักแล้ว)"
+
+[[outputs]]
+id = "W_CW45Xc1ghOeynjol5_-"
+uri = "file://attached_assets/import_products_ETaxCenter.xlsx"
+type = "table"
+title = "สินค้า — พร้อมนำเข้า E-Tax Center (804 รหัส × คลัง = 1,438 row)"
+
+[[outputs]]
+id = "y1kv2GkcsTW3Vnc8QwQ08"
+uri = "file://attached_assets/import_employees_ETaxCenter.xlsx"
+type = "table"
+title = "พนักงาน EM001-EM017 — พร้อมตั้ง prefix EM"
+
+[[outputs]]
+id = "1-SeO_VucQeUr-GobYEKA"
+uri = "file://attached_assets/efiling-spec-checklist.md"
+type = "text"
+title = "📚 Spec Checklist + Roadmap"
+
+[[outputs]]
+id = "orjW-4tm5fVLKSFzL0l1S"
+uri = "file://attached_assets/batch-summary-2026-04-21.md"
+type = "text"
+title = "สรุป Batch รอพี่ช้างอนุมัติ — 25 ไฟล์ + 1 SQL"
+
+[[outputs]]
+id = "eTXgkOpxSzoJf-mlsxM7L"
+uri = "file://attached_assets/stamp_topverra_nobg.png"
+type = "image"
+title = "Top Verra Bedding — ตรายาง (ไม่มีพื้นหลัง)"
+
+[[outputs]]
+id = "3PmUDPNpUedmmCSvkofuz"
+uri = "file://attached_assets/stamp_subsombun_nobg.png"
+type = "image"
+title = "Subsombunpaisan Singto — ตรายาง (ไม่มีพื้นหลัง)"
+
+[[outputs]]
+id = "L9HEhP3v6mq7beJ0oeBSK"
+uri = "file://db/pending-production-changes.txt"
+type = "text"
+title = "Pending Production DB Changes (ต้องขออนุมัติก่อน deploy)"

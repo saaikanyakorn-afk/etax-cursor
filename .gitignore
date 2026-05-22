@@ -1,0 +1,31 @@
+node_modules
+dist
+.DS_Store
+server/public
+vite.config.ts.*
+*.tar.gz
+*.zip
+*.patch
+.dev-db-choice
+.clone-history.json
+.env
+attached_assets/
+uploads/
+.canvas/assets/
+client/public/assets/
+cookie.txt
+/tmp/
+logs/
+
+# Data files (import/export/temp)
+*.xlsx
+*.sql
+!drizzle/*.sql
+
+# Deploy package (may contain secrets)
+deploy-package/
+
+# Local scratch / agent temp files (root only)
+/_*.json
+/_*.ts
+/_*.tsx

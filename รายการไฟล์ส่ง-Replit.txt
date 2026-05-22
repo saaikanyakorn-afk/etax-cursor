@@ -1,0 +1,26 @@
+# รายการไฟล์ที่ต้องไปถึง Replit (รอบ Cursor — ไม่ใช้ Git)
+# ติ๊กทีละบรรทัดเมื่อ copy หรือ zip แล้ว
+
+[ ] โฟลวขาย-และสถานะ.md
+[ ] พี่ทราย-เช็กก่อนผ่าน.md
+[ ] เช็กไข่-ทำครบหรือยัง.md
+[ ] รายการไฟล์ส่ง-Replit.txt
+
+[ ] shared/payment-method-utils.ts
+[ ] shared/sales-doc-status.ts
+[ ] server/sales-chain-status.ts
+[ ] client/src/components/doc-status-badge.tsx
+
+[ ] server/route-helpers.ts
+[ ] server/routes/sales-docs-routes.ts
+[ ] server/routes/expense-routes.ts
+[ ] server/routes/billing-notes-routes.ts
+[ ] server/routes/accounting-routes.ts
+[ ] server/routes/purchase-routes.ts
+
+[ ] client/src/pages/sales/tax-invoice-form.tsx
+[ ] client/src/pages/purchases/expense.tsx
+[ ] client/src/components/related-documents.tsx
+[ ] client/src/pages/sales/invoice-list.tsx
+
+# เสร็จแล้วส่งให้ไข่ restart server — อย่าให้ไข่แก้โค้ดก่อนเทส
