@@ -226,7 +226,7 @@ export interface IStorage {
   deleteAccountingFormula(id: number): Promise<boolean>;
   getFormulaLines(formulaId: number): Promise<AccountingFormulaLine[]>;
   setFormulaLines(formulaId: number, lines: Omit<InsertAccountingFormulaLine, "formulaId">[]): Promise<AccountingFormulaLine[]>;
-  seedDefaultFormulas(companyId: number, businessType: string, txOverride?: any): Promise<void>;
+  seedDefaultFormulas(companyId: number, businessType: string, txOverride?: any): Promise<{ created: number; skipped: number }>;
 
   getDocumentSettings(companyId: number): Promise<DocumentSettings | undefined>;
   upsertDocumentSettings(companyId: number, data: Partial<InsertDocumentSettings>): Promise<DocumentSettings>;
@@ -250,7 +250,7 @@ export interface IStorage {
   bulkCreateProducts(productList: InsertProduct[]): Promise<Product[]>;
   getContactSettings(companyId: number): Promise<ContactSettings | undefined>;
   upsertContactSettings(data: InsertContactSettings): Promise<ContactSettings>;
-  getNextContactCode(companyId: number): Promise<string>;
+  getNextContactCode(companyId: number, contactType?: "customer" | "vendor" | "both"): Promise<string>;
 
   getBomHeaders(companyId: number, productId?: number): Promise<BomHeader[]>;
   getBomHeader(id: number): Promise<BomHeader | undefined>;
@@ -280,7 +280,7 @@ export interface IStorage {
 
   getProductStock(companyId: number, productId?: number): Promise<ProductStock[]>;
   upsertProductStock(companyId: number, productId: number, quantity: string): Promise<ProductStock>;
-  adjustStock(companyId: number, productId: number, delta: string, movementType: string, notes?: string, referenceType?: string, referenceId?: number): Promise<ProductStock>;
+  adjustStock(companyId: number, productId: number, delta: string, movementType: string, notes?: string, referenceType?: string, referenceId?: number, extra?: { unitCost?: string; totalCost?: string; referenceNo?: string; createdBy?: number; warehouseId?: number | null }): Promise<ProductStock>;
   getStockMovements(companyId: number, productId?: number): Promise<StockMovement[]>;
 
   getEcommerceConnections(companyId: number): Promise<EcommerceConnection[]>;
@@ -853,6 +853,15 @@ export class DatabaseStorage implements IStorage {
         assignedEmployeeName: employees.nickname,
         assignedEmployeeFullName: employees.fullName,
         businessType: companies.businessType,
+        accountCount: sql<number>`(
+          SELECT COUNT(*)::int FROM accounts
+          WHERE accounts.company_id = ${firmClients.companyId}
+        )`,
+        formulaCount: sql<number>`(
+          SELECT COUNT(*)::int FROM accounting_formulas
+          WHERE accounting_formulas.company_id = ${firmClients.companyId}
+            AND accounting_formulas.active = true
+        )`,
       })
       .from(firmClients)
       .leftJoin(employees, eq(firmClients.assignedTo, employees.id))
@@ -1609,12 +1618,31 @@ export class DatabaseStorage implements IStorage {
     return db.insert(accountingFormulaLines).values(values).returning();
   }
 
-  async seedDefaultFormulas(companyId: number, businessType: string, txOverride?: any): Promise<void> {
+  async seedDefaultFormulas(companyId: number, businessType: string, txOverride?: any): Promise<{ created: number; skipped: number }> {
     const conn = txOverride || db;
-    const { DEFAULT_FORMULAS } = await import("@shared/accounting-formulas");
-    const formulaBusinessType = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
-    const matching = DEFAULT_FORMULAS.filter(f => f.businessType === formulaBusinessType);
+    const { getDefaultFormulasForCompany, formulaTemplateKey } = await import("@shared/accounting-formula-scope");
+    const matching = getDefaultFormulasForCompany(businessType);
+
+    const existing = await conn
+      .select({
+        documentType: accountingFormulas.documentType,
+        businessType: accountingFormulas.businessType,
+      })
+      .from(accountingFormulas)
+      .where(eq(accountingFormulas.companyId, companyId));
+    const existingKeys = new Set(
+      existing.map((f) => formulaTemplateKey(f.documentType, f.businessType)),
+    );
+
+    let created = 0;
+    let skipped = 0;
+
     for (const tmpl of matching) {
+      const key = formulaTemplateKey(tmpl.documentType, tmpl.businessType);
+      if (existingKeys.has(key)) {
+        skipped++;
+        continue;
+      }
       const [formula] = await conn.insert(accountingFormulas).values({
         companyId,
         documentType: tmpl.documentType,
@@ -1623,13 +1651,18 @@ export class DatabaseStorage implements IStorage {
         nameTh: tmpl.nameTh,
         description: tmpl.description,
         noJournalEntry: tmpl.noJournalEntry || false,
+        active: true,
       }).returning();
+      existingKeys.add(key);
       if (tmpl.lines.length > 0) {
         await conn.insert(accountingFormulaLines).values(
-          tmpl.lines.map(l => ({ formulaId: formula.id, ...l }))
+          tmpl.lines.map((l) => ({ formulaId: formula.id, ...l })),
         );
       }
+      created++;
     }
+
+    return { created, skipped };
   }
 
   async getDocumentSettings(companyId: number): Promise<DocumentSettings | undefined> {
@@ -1797,17 +1830,20 @@ export class DatabaseStorage implements IStorage {
     return created;
   }
 
-  async getNextContactCode(companyId: number): Promise<string> {
+  async getNextContactCode(companyId: number, contactType: "customer" | "vendor" | "both" = "customer"): Promise<string> {
+    const { resolveContactCodePrefix, normalizeContactCodeType } = await import("@shared/contact-code");
     const settings = await this.getContactSettings(companyId);
-    const prefix = settings?.codePrefix || "C";
+    const type = normalizeContactCodeType(contactType);
+    const prefix = resolveContactCodePrefix(settings, type);
     const digits = settings?.codeDigits || 4;
-    const regexPattern = '^' + prefix + '[0-9]+$';
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regexPattern = "^" + escaped + "[0-9]+$";
     const allCodes = await db.select({ code: contacts.code })
       .from(contacts)
       .where(and(
         eq(contacts.companyId, companyId),
         eq(contacts.active, true),
-        sql`code ~ ${regexPattern}`
+        sql`code ~ ${regexPattern}`,
       ));
     let maxNum = 0;
     for (const row of allCodes) {
@@ -1815,8 +1851,9 @@ export class DatabaseStorage implements IStorage {
       const num = parseInt(numPart, 10);
       if (!isNaN(num) && num > maxNum) maxNum = num;
     }
-    console.log(`[next-code] companyId=${companyId} prefix=${prefix} found=${allCodes.length} maxNum=${maxNum} next=${prefix}${String(maxNum + 1).padStart(digits, "0")}`);
-    return prefix + String(maxNum + 1).padStart(digits, "0");
+    const next = prefix + String(maxNum + 1).padStart(digits, "0");
+    console.log(`[next-code] companyId=${companyId} type=${type} prefix=${prefix} found=${allCodes.length} maxNum=${maxNum} next=${next}`);
+    return next;
   }
 
   async getBomHeaders(companyId: number, productId?: number): Promise<BomHeader[]> {
@@ -1957,13 +1994,14 @@ export class DatabaseStorage implements IStorage {
     return created;
   }
 
-  async adjustStock(companyId: number, productId: number, delta: string, movementType: string, notes?: string, referenceType?: string, referenceId?: number, extra?: { unitCost?: string; totalCost?: string; referenceNo?: string; createdBy?: number }): Promise<ProductStock> {
+  async adjustStock(companyId: number, productId: number, delta: string, movementType: string, notes?: string, referenceType?: string, referenceId?: number, extra?: { unitCost?: string; totalCost?: string; referenceNo?: string; createdBy?: number; warehouseId?: number | null }): Promise<ProductStock> {
     const [existing] = await db.select().from(productStock)
       .where(and(eq(productStock.companyId, companyId), eq(productStock.productId, productId)));
     const currentQty = Number(existing?.quantity || "0");
     const newQty = String(currentQty + Number(delta));
     await db.insert(stockMovements).values({
       companyId, productId, movementType, quantity: delta, notes, referenceType, referenceId,
+      warehouseId: extra?.warehouseId ?? null,
       unitCost: extra?.unitCost || "0",
       totalCost: extra?.totalCost || "0",
       referenceNo: extra?.referenceNo || null,

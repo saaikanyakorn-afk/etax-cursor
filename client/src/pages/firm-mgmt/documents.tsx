@@ -118,14 +118,15 @@ function ClientDocumentsTab({ companyId }: { companyId: number | null }) {
     }
   }, [createOpen, companyClients]);
 
-  const firmClientIdForQuery = filterClient !== "all" ? Number(filterClient) : undefined;
+  const firmClientIdForQuery =
+    filterClient === "self" ? "self" : filterClient !== "all" ? Number(filterClient) : undefined;
 
   const { data: monthSummary = [], isLoading } = useQuery<any[]>({
     queryKey: ["/api/client-documents/monthly-summary", companyId, firmClientIdForQuery],
     queryFn: async () => {
       const params = new URLSearchParams();
       if (companyId) params.set("companyId", String(companyId));
-      if (firmClientIdForQuery) params.set("firmClientId", String(firmClientIdForQuery));
+      if (firmClientIdForQuery !== undefined) params.set("firmClientId", String(firmClientIdForQuery));
       const r = await fetch(`/api/client-documents/monthly-summary?${params}`, { credentials: "include" });
       return r.ok ? r.json() : [];
     },
@@ -138,7 +139,7 @@ function ClientDocumentsTab({ companyId }: { companyId: number | null }) {
       if (!selectedMonth) return [];
       const params = new URLSearchParams();
       if (companyId) params.set("companyId", String(companyId));
-      if (firmClientIdForQuery) params.set("firmClientId", String(firmClientIdForQuery));
+      if (firmClientIdForQuery !== undefined) params.set("firmClientId", String(firmClientIdForQuery));
       params.set("month", String(selectedMonth.month));
       params.set("year", String(selectedMonth.year));
       params.set("source", sourceTab);
@@ -154,7 +155,7 @@ function ClientDocumentsTab({ companyId }: { companyId: number | null }) {
       if (!selectedMonth) return [];
       const params = new URLSearchParams();
       if (companyId) params.set("companyId", String(companyId));
-      if (firmClientIdForQuery) params.set("firmClientId", String(firmClientIdForQuery));
+      if (firmClientIdForQuery !== undefined) params.set("firmClientId", String(firmClientIdForQuery));
       params.set("month", String(selectedMonth.month));
       params.set("year", String(selectedMonth.year));
       const r = await fetch(`/api/client-documents/month-links?${params}`, { credentials: "include" });
@@ -381,6 +382,7 @@ function ClientDocumentsTab({ companyId }: { companyId: number | null }) {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">ลูกค้าทั้งหมด</SelectItem>
+              <SelectItem value="self">สำนักงานของเรา (LINE)</SelectItem>
               {companyClients.map((c: any) => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
             </SelectContent>
           </Select>

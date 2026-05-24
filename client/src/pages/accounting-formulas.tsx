@@ -14,22 +14,17 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useToast } from "@/hooks/use-toast";
 import { useCompany } from "@/lib/company-context";
 import { DEFAULT_FORMULAS, DOCUMENT_TYPES, type DefaultFormulaTemplate } from "@shared/accounting-formulas";
-
-const BIZ_TYPE_MAP: Record<string, string> = {
-  service: "service",
-  trading: "trading",
-  ecommerce: "ecommerce",
-  mixed: "mixed",
-  accounting: "accounting",
-  accounting_firm: "accounting",
-  online_shop: "ecommerce",
-  company: "mixed",
-};
+import {
+  getPrimaryFormulaBusinessType,
+  isFormulaRelevantToCompany,
+  normalizeCompanyBusinessType,
+} from "@shared/accounting-formula-scope";
 
 const BIZ_TYPE_LABELS: Record<string, string> = {
   service: "ธุรกิจบริการ",
   trading: "ซื้อมา-ขายไป",
   ecommerce: "E-Commerce",
+  restaurant: "ร้านอาหาร",
   mixed: "ธุรกิจผสม",
   accounting: "สำนักงานบัญชี",
   ecommerce_commission: "ล้างค่าคอมมิชชั่น TikTok (TTSTHAC)",
@@ -100,6 +95,8 @@ export default function AccountingFormulas() {
   const [validateResult, setValidateResult] = useState<any>(null);
   const [validating, setValidating] = useState(false);
   const [fixing, setFixing] = useState(false);
+  const [seeding, setSeeding] = useState(false);
+  const [showAllFormulas, setShowAllFormulas] = useState(false);
 
   const runFixNames = async () => {
     if (!selectedCompanyId) return;
@@ -115,7 +112,7 @@ export default function AccountingFormulas() {
       const data = await r.json();
       toast({
         title: "แก้ไขชื่อบัญชีสำเร็จ",
-        description: `อัปเดตสูตรที่บันทึก ${data.fixedSavedLines} รายการ, สร้างสูตรใหม่จาก default ${data.fixedDefaultFormulas} สูตร`,
+        description: `สร้างสูตรใหม่ ${data.seededFormulas ?? data.fixedDefaultFormulas ?? 0} ชุด, แก้ชื่อบัญชี ${data.fixedSavedLines} รายการ`,
         variant: "success" as any,
       });
       queryClient.invalidateQueries({ queryKey: ["/api/accounting-formulas"] });
@@ -125,6 +122,32 @@ export default function AccountingFormulas() {
       toast({ title: "เกิดข้อผิดพลาด", description: err.message, variant: "destructive" });
     } finally {
       setFixing(false);
+    }
+  };
+
+  const runSeedFormulas = async () => {
+    if (!selectedCompanyId) return;
+    setSeeding(true);
+    try {
+      const r = await fetch("/api/accounting-formulas/seed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ companyId: selectedCompanyId, businessType: rawBusinessType }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.message || "สร้างสูตรไม่สำเร็จ");
+      toast({
+        title: "สร้างสูตรมาตรฐานสำเร็จ",
+        description: data.message,
+        variant: "success" as any,
+      });
+      queryClient.invalidateQueries({ queryKey: ["/api/accounting-formulas"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/accounting-formulas/status"] });
+    } catch (err: any) {
+      toast({ title: "เกิดข้อผิดพลาด", description: err.message, variant: "destructive" });
+    } finally {
+      setSeeding(false);
     }
   };
 
@@ -144,8 +167,25 @@ export default function AccountingFormulas() {
     }
   };
 
-  const rawBusinessType = selectedCompany?.businessType || "mixed";
-  const mappedBusinessType = BIZ_TYPE_MAP[rawBusinessType] || "mixed";
+  const rawBusinessType = normalizeCompanyBusinessType(selectedCompany?.businessType);
+  const mappedBusinessType = getPrimaryFormulaBusinessType(rawBusinessType);
+
+  const { data: formulaStatus } = useQuery<{
+    savedCount: number;
+    expectedCount: number;
+    hasChart: boolean;
+    ready: boolean;
+    businessType: string;
+  }>({
+    queryKey: ["/api/accounting-formulas/status", selectedCompanyId],
+    queryFn: async () => {
+      if (!selectedCompanyId) return null as any;
+      const r = await fetch(`/api/accounting-formulas/status?companyId=${selectedCompanyId}`, { credentials: "include" });
+      if (!r.ok) throw new Error("โหลดสถานะสูตรไม่สำเร็จ");
+      return r.json();
+    },
+    enabled: !!selectedCompanyId,
+  });
 
   const { data: customFormulas = [] } = useQuery<any[]>({
     queryKey: ["/api/accounting-formulas", selectedCompanyId],
@@ -198,6 +238,7 @@ export default function AccountingFormulas() {
     }
 
     for (const def of defaults) {
+      if (!showAllFormulas && !isFormulaRelevantToCompany(def.businessType, rawBusinessType)) continue;
       const key = `${def.documentType}|${def.businessType}`;
       if (!addedKeys.has(key)) {
         addedKeys.add(key);
@@ -217,7 +258,7 @@ export default function AccountingFormulas() {
     }
 
     return result;
-  }, [customFormulas, mappedBusinessType, rawBusinessType]);
+  }, [customFormulas, rawBusinessType, showAllFormulas]);
 
   const docTypesWithFormulas = useMemo(() => {
     const types = new Set(mergedFormulas.map(f => f.documentType));
@@ -440,9 +481,22 @@ export default function AccountingFormulas() {
             </div>
             <div>
               <h1 className="text-lg font-bold" data-testid="text-formulas-title">สูตรบัญชี</h1>
-              <p className="text-[11px] text-muted-foreground">ตั้งค่าบันทึกบัญชีอัตโนมัติ</p>
+              <p className="text-[11px] text-muted-foreground">
+                ประเภทธุรกิจ: {BIZ_TYPE_LABELS[mappedBusinessType] || mappedBusinessType}
+                {formulaStatus ? ` · บันทึกแล้ว ${formulaStatus.savedCount}/${formulaStatus.expectedCount}` : ""}
+              </p>
             </div>
           </div>
+
+          {formulaStatus && !formulaStatus.ready && (
+            <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+              {!formulaStatus.hasChart
+                ? "ยังไม่มีผังบัญชี — ตั้งผังที่เมนูผังบัญชีก่อน"
+                : formulaStatus.savedCount === 0
+                  ? "ยังไม่มีสูตรในบริษัท — กด「สร้างสูตรมาตรฐาน」เพื่อให้บันทึกอัตโนมัติทำงาน"
+                  : "สูตรยังไม่ครบ — กดสร้างสูตรมาตรฐานเพิ่มหรือตรวจสอบสูตร"}
+            </div>
+          )}
 
           <div className="relative mb-3">
             <Search className="absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
@@ -490,13 +544,29 @@ export default function AccountingFormulas() {
           </div>
 
           <Button
+            className="mt-3 w-full bg-[#05b187] hover:bg-[#049a76] text-white"
+            onClick={runSeedFormulas}
+            disabled={seeding || !formulaStatus?.hasChart}
+            data-testid="button-seed-formulas"
+          >
+            <BookOpen className="h-4 w-4 mr-1" /> {seeding ? "กำลังสร้าง..." : "สร้างสูตรมาตรฐาน"}
+          </Button>
+          <Button
             variant="outline"
-            className="mt-3 w-full border-[#03c9d7] text-[#03c9d7] hover:bg-[#03c9d7]/10"
+            className="mt-1.5 w-full border-[#03c9d7] text-[#03c9d7] hover:bg-[#03c9d7]/10"
             onClick={runValidation}
             disabled={validating}
             data-testid="button-validate-formulas"
           >
             <ShieldCheck className="h-4 w-4 mr-1" /> {validating ? "กำลังตรวจสอบ..." : "ตรวจสอบสูตรบัญชี"}
+          </Button>
+          <Button
+            variant="ghost"
+            className="mt-1 w-full text-xs text-muted-foreground"
+            onClick={() => setShowAllFormulas((v) => !v)}
+            data-testid="button-toggle-all-formulas"
+          >
+            {showAllFormulas ? "แสดงเฉพาะสูตรของธุรกิจนี้" : "แสดงสูตรทั้งระบบ (อ้างอิง)"}
           </Button>
           <Button
             className="mt-1.5 w-full bg-[#fb9678] hover:bg-[#e8856a] text-white"

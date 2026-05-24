@@ -43,7 +43,7 @@ const emptyForm = {
   name: "", nickname: "", nameEn: "", nameZh: "",
   branch: "สำนักงานใหญ่", branchEn: "", branchZh: "",
   ownerName: "", ownerNameEn: "", ownerNameZh: "",
-  chartTemplate: "standard", businessType: "mixed",
+  chartTemplate: "none", businessType: "mixed",
   contactPerson: "", phone: "", fax: "", email: "", website: "",
   taxId: "", address: "", addressEn: "", addressZh: "",
   assignedTo: "none", invoiceCount: 0, serviceFee: "0", whtRate: "3",
@@ -158,6 +158,30 @@ export default function ClientForm() {
     targetDbMachineId: data.targetDbMachineId && data.targetDbMachineId !== "none" ? Number(data.targetDbMachineId) : null,
   });
 
+  const applySetupMutation = useMutation({
+    mutationFn: async () => {
+      const r = await fetch(`/api/firm-clients/${editId}/apply-accounting-setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chartTemplate: form.chartTemplate,
+          businessType: form.businessType,
+          seedFormulas: true,
+        }),
+        credentials: "include",
+      });
+      if (!r.ok) { const d = await r.json(); throw new Error(d.message); }
+      return r.json();
+    },
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/firm-clients"] });
+      toast({ title: "ตั้งค่าบัญชีสำเร็จ", description: data.message });
+    },
+    onError: (err: any) => {
+      toast({ title: "ตั้งค่าบัญชีไม่สำเร็จ", description: err.message, variant: "destructive" });
+    },
+  });
+
   const saveMutation = useMutation({
     mutationFn: async (data: any) => {
       const url = isEdit ? `/api/firm-clients/${editId}` : "/api/firm-clients";
@@ -179,7 +203,15 @@ export default function ClientForm() {
       queryClient.invalidateQueries({ queryKey: ["/api/firm/stats"] });
       queryClient.invalidateQueries({ queryKey: ["/api/companies"] });
       queryClient.invalidateQueries({ queryKey: ["/api/firm-clients/teams/all"] });
-      toast({ title: isEdit ? "อัปเดตลูกค้าสำเร็จ" : "เพิ่มลูกค้าสำเร็จ" });
+      queryClient.invalidateQueries({ queryKey: ["/api/contacts"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/etax-hub/boards"] });
+      toast({
+        title: isEdit ? "อัปเดตลูกค้าสำเร็จ" : "เพิ่มลูกค้าสำเร็จ",
+        description: isEdit
+          ? "ซิงก์ข้อมูลไปรายชื่อคู่ค้าและบอร์ด eTax Center แล้ว"
+          : "สร้างรหัสคู่ค้า (ถ้ายังไม่มี) และเพิ่มการ์ดบนบอร์ด eTax Center แล้ว",
+        variant: "success" as any,
+      });
       navigate("/firm-mgmt/clients");
     },
     onError: (err: any) => {
@@ -226,32 +258,55 @@ export default function ClientForm() {
               <div className="border-b pb-4">
                 <h2 className="text-sm font-semibold mb-3" style={{ color: "#03c9d7" }}>การตั้งค่าบัญชี</h2>
                 <div className="space-y-4">
-                  {!isEdit && (
-                    <div>
-                      <Label className="flex items-center gap-1.5">
-                        <FileSpreadsheet className="h-4 w-4" style={{ color: "#03c9d7" }} />
-                        ผังบัญชี & สูตรบัญชี
-                      </Label>
-                      <Select value={form.chartTemplate} onValueChange={v => {
-                        const inferred = CHART_TO_BUSINESS_TYPE[v] || "mixed";
-                        setForm({...form, chartTemplate: v, businessType: inferred});
-                      }}>
-                        <SelectTrigger data-testid="select-chart-template">
-                          <SelectValue placeholder="เลือกรูปแบบผังบัญชี" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {CHART_TEMPLATES.map(t => (
-                            <SelectItem key={t.key} value={t.key}>{t.label}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                      <p className="text-xs text-muted-foreground mt-1">
-                        {CHART_TEMPLATES.find(t => t.key === form.chartTemplate)?.description}
-                      </p>
-                    </div>
-                  )}
                   <div>
-                    <Label>ประเภทธุรกิจ (Tax Point)</Label>
+                    <Label className="flex items-center gap-1.5">
+                      <FileSpreadsheet className="h-4 w-4" style={{ color: "#03c9d7" }} />
+                      ผังบัญชี (template)
+                    </Label>
+                    <Select value={form.chartTemplate} onValueChange={v => {
+                      const inferred = CHART_TO_BUSINESS_TYPE[v] || form.businessType;
+                      setForm({...form, chartTemplate: v, businessType: inferred || "mixed"});
+                    }}>
+                      <SelectTrigger data-testid="select-chart-template">
+                        <SelectValue placeholder="เลือกรูปแบบผังบัญชี" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {CHART_TEMPLATES.map(t => (
+                          <SelectItem key={t.key} value={t.key}>{t.label}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <p className="text-xs text-muted-foreground mt-1">
+                      {CHART_TEMPLATES.find(t => t.key === form.chartTemplate)?.description}
+                    </p>
+                    {isEdit ? (
+                      <div className="mt-2 flex flex-wrap gap-2 items-center">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={applySetupMutation.isPending}
+                          onClick={() => applySetupMutation.mutate()}
+                          data-testid="button-apply-accounting-setup"
+                        >
+                          {applySetupMutation.isPending ? "กำลังสร้าง..." : "สร้างผัง+สูตรตาม template"}
+                        </Button>
+                        <p className="text-xs text-muted-foreground">
+                          สร้างผังเฉพาะเมื่อยังไม่มี · สูตรจะเติมเฉพาะที่ยังไม่มี
+                        </p>
+                      </div>
+                    ) : form.chartTemplate === "none" ? (
+                      <p className="text-xs text-amber-700 mt-1">
+                        เลือก「ไม่นำเข้า」ถ้าย้ายจากโปรแกรมเดิม — นำเข้าผังที่หน้าผังบัญชีของลูกค้าภายหลัง
+                      </p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground mt-1">
+                        ระบบจะสร้างผังและสูตรเมื่อบันทึกลูกค้าใหม่
+                      </p>
+                    )}
+                  </div>
+                  <div>
+                    <Label>ประเภทธุรกิจ (สูตรบันทึกบัญชี)</Label>
                     <Select value={form.businessType} onValueChange={v => setForm({...form, businessType: v})}>
                       <SelectTrigger data-testid="select-business-type">
                         <SelectValue placeholder="เลือกประเภทธุรกิจ" />

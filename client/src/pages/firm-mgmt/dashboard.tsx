@@ -3,7 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import { Building2, ArrowUpRight, Plus, Pencil, Trash2, UserCircle, Phone, Mail, FileSpreadsheet, FileText, Upload, Download, AlertCircle, CheckCircle2, FileArchive, Server } from "lucide-react";
+import { Building2, ArrowUpRight, Plus, Pencil, Trash2, UserCircle, Phone, Mail, FileSpreadsheet, FileText, Upload, Download, AlertCircle, CheckCircle2, FileArchive, Server, Settings2 } from "lucide-react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, useMemo } from "react";
 import { useLocation } from "wouter";
@@ -71,7 +71,7 @@ const emptyForm = {
   ownerName: "",
   ownerNameEn: "",
   ownerNameZh: "",
-  chartTemplate: "standard",
+  chartTemplate: "none",
   businessType: "mixed",
   contactPerson: "",
   phone: "",
@@ -108,6 +108,9 @@ export default function FirmManagement() {
   const [, navigate] = useLocation();
   const [clientSearch, setClientSearch] = useState("");
   const [selectedClientIds, setSelectedClientIds] = useState<Set<number>>(new Set());
+  const [bulkAccountingOpen, setBulkAccountingOpen] = useState(false);
+  const [bulkChartTemplate, setBulkChartTemplate] = useState("standard");
+  const [bulkOnlyIncomplete, setBulkOnlyIncomplete] = useState(true);
 
   const { data: clientsData } = useQuery<any[]>({
     queryKey: ["/api/firm-clients"],
@@ -407,6 +410,33 @@ export default function FirmManagement() {
     },
   });
 
+  const bulkAccountingMutation = useMutation({
+    mutationFn: async (ids: number[]) => {
+      const r = await fetch("/api/firm-clients/bulk-accounting-setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientIds: ids,
+          chartTemplate: bulkChartTemplate,
+          seedFormulas: true,
+          onlyIncomplete: bulkOnlyIncomplete,
+        }),
+        credentials: "include",
+      });
+      if (!r.ok) { const d = await r.json(); throw new Error(d.message); }
+      return r.json();
+    },
+    onSuccess: (data) => {
+      invalidateAll();
+      setBulkAccountingOpen(false);
+      setSelectedClientIds(new Set());
+      toast({ title: data.message || "ตั้งค่าบัญชีเสร็จแล้ว", description: `สำเร็จ ${data.succeeded} รายการ` });
+    },
+    onError: (err: any) => {
+      toast({ title: "ตั้งค่าบัญชีไม่สำเร็จ", description: err.message, variant: "destructive" });
+    },
+  });
+
   const syncContactsMutation = useMutation({
     mutationFn: async () => {
       const r = await fetch("/api/firm-clients/sync-contacts", { method: "POST", credentials: "include" });
@@ -676,19 +706,74 @@ export default function FirmManagement() {
           </div>
           <div className="flex items-center gap-2 flex-wrap">
           {selectedClientIds.size > 0 && (
-            <Button
-              variant="outline"
-              className="border-red-400 text-red-500 hover:bg-red-50"
-              data-testid="button-bulk-delete-selected"
-              disabled={bulkDeleteSelectedMutation.isPending}
-              onClick={() => {
-                if (confirm(`ต้องการลบลูกค้าที่เลือก ${selectedClientIds.size} รายการ?\n\n⚠️ การกระทำนี้ไม่สามารถย้อนกลับได้`)) {
-                  bulkDeleteSelectedMutation.mutate(Array.from(selectedClientIds));
-                }
-              }}
-            >
-              {bulkDeleteSelectedMutation.isPending ? "กำลังลบ..." : `ลบที่เลือก (${selectedClientIds.size})`}
-            </Button>
+            <>
+              <Dialog open={bulkAccountingOpen} onOpenChange={setBulkAccountingOpen}>
+                <DialogTrigger asChild>
+                  <Button
+                    variant="outline"
+                    className="border-[#03c9d7] text-[#03c9d7] hover:bg-cyan-50"
+                    data-testid="button-bulk-accounting-setup"
+                  >
+                    <Settings2 className="h-4 w-4 mr-1" />
+                    ตั้งผัง+สูตร ({selectedClientIds.size})
+                  </Button>
+                </DialogTrigger>
+                <DialogContent className="max-w-md">
+                  <DialogHeader>
+                    <DialogTitle>ตั้งค่าบัญชีแบบกลุ่ม</DialogTitle>
+                  </DialogHeader>
+                  <div className="space-y-4 py-2">
+                    <p className="text-sm text-muted-foreground">
+                      จะตั้งผังและสูตรให้ลูกค้าที่เลือก <strong>{selectedClientIds.size}</strong> ราย (สูงสุด 100 รายการต่อครั้ง)
+                    </p>
+                    <div>
+                      <Label>แม่แบบผังบัญชี</Label>
+                      <Select value={bulkChartTemplate} onValueChange={setBulkChartTemplate}>
+                        <SelectTrigger className="mt-1">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {CHART_TEMPLATES.filter(t => t.key !== "none").map(t => (
+                            <SelectItem key={t.key} value={t.key}>{t.label}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <label className="flex items-center gap-2 text-sm cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="rounded"
+                        checked={bulkOnlyIncomplete}
+                        onChange={e => setBulkOnlyIncomplete(e.target.checked)}
+                      />
+                      ข้ามลูกค้าที่มีผังและสูตรครบแล้ว
+                    </label>
+                    <Button
+                      className="w-full"
+                      style={{ background: "#03c9d7" }}
+                      disabled={bulkAccountingMutation.isPending}
+                      onClick={() => bulkAccountingMutation.mutate(Array.from(selectedClientIds))}
+                      data-testid="button-confirm-bulk-accounting"
+                    >
+                      {bulkAccountingMutation.isPending ? "กำลังตั้งค่า..." : "เริ่มตั้งค่าบัญชี"}
+                    </Button>
+                  </div>
+                </DialogContent>
+              </Dialog>
+              <Button
+                variant="outline"
+                className="border-red-400 text-red-500 hover:bg-red-50"
+                data-testid="button-bulk-delete-selected"
+                disabled={bulkDeleteSelectedMutation.isPending}
+                onClick={() => {
+                  if (confirm(`ต้องการลบลูกค้าที่เลือก ${selectedClientIds.size} รายการ?\n\n⚠️ การกระทำนี้ไม่สามารถย้อนกลับได้`)) {
+                    bulkDeleteSelectedMutation.mutate(Array.from(selectedClientIds));
+                  }
+                }}
+              >
+                {bulkDeleteSelectedMutation.isPending ? "กำลังลบ..." : `ลบที่เลือก (${selectedClientIds.size})`}
+              </Button>
+            </>
           )}
           <Button
             variant="outline"
@@ -811,6 +896,11 @@ export default function FirmManagement() {
                           <p key={i} className="text-xs text-amber-700">{err}</p>
                         ))}
                       </div>
+                    )}
+                    {importResult.imported > 0 && (
+                      <p className="text-xs text-muted-foreground mt-2">
+                        ขั้นถัดไป: เปิดลูกค้าแต่ละรายเพื่อสร้างผังบัญชี/สูตร หรือนำเข้าผังจากโปรแกรมเดิมที่หน้าผังบัญชีของบริษัทลูกค้า
+                      </p>
                     )}
                   </div>
                 )}
@@ -993,6 +1083,18 @@ export default function FirmManagement() {
                         {client.branch && (
                           <div className="text-xs text-muted-foreground mt-0.5">{client.branch}</div>
                         )}
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {(client.accountCount ?? 0) === 0 ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">รอตั้งผังบัญชี</span>
+                          ) : (client.formulaCount ?? 0) === 0 ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">รอสูตรบัญชี</span>
+                          ) : (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-green-100 text-green-800">พร้อมบัญชี</span>
+                          )}
+                          {client.chartTemplate && client.chartTemplate !== "none" && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-700">แผน: {client.chartTemplate}</span>
+                          )}
+                        </div>
                         {client.email && (
                           <div className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
                             <Mail className="h-3 w-3" /> {client.email}

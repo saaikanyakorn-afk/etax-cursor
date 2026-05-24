@@ -6,8 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Switch } from "@/components/ui/switch";
-import { Building2, Save, Loader2, Phone, Mail, Globe, MapPin, FileText, MessageCircle, ShieldCheck, Receipt, Package } from "lucide-react";
+import { Building2, Save, Loader2, Phone, Mail, Globe, MapPin, FileText, MessageCircle, ShieldCheck, Receipt } from "lucide-react";
 import { DatePicker, type DateFormat } from "@/components/ui/date-picker";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, useEffect } from "react";
@@ -20,17 +19,6 @@ export default function CompanyInfo() {
   const { selectedCompanyId, companies } = useCompany();
   const company = companies.find(c => c.id === selectedCompanyId) || null;
   const isLoading = !companies || companies.length === 0;
-  const { data: permData } = useQuery<any>({
-    queryKey: ["/api/permissions/me", selectedCompanyId],
-    queryFn: async () => {
-      const params = selectedCompanyId ? `?companyId=${selectedCompanyId}` : "";
-      const r = await fetch(`/api/permissions/me${params}`, { credentials: "include" });
-      if (!r.ok) return null;
-      return r.json();
-    },
-    staleTime: 60000,
-  });
-  const hasPurchasesModule = permData?.role === "admin" || permData?.permissions?.purchases !== false;
 
   const [form, setForm] = useState({
     name: "",
@@ -53,10 +41,6 @@ export default function CompanyInfo() {
     businessType: "mixed",
     vatRegistered: false,
     vatRegisteredDate: "",
-    inventoryCostingMethod: "moving_average",
-    inventoryAccountingMethod: "none",
-    stockEntrySource: "gr",
-    ecomAutoReceiveStock: false,
   });
 
   useEffect(() => {
@@ -82,10 +66,6 @@ export default function CompanyInfo() {
         businessType: company.businessType || "mixed",
         vatRegistered: (company as any).vatRegistered || false,
         vatRegisteredDate: (company as any).vatRegisteredDate || "",
-        inventoryCostingMethod: (company as any).inventoryCostingMethod || "moving_average",
-        inventoryAccountingMethod: (company as any).inventoryAccountingMethod || "none",
-        stockEntrySource: (company as any).stockEntrySource || "gr",
-        ecomAutoReceiveStock: (company as any).ecomAutoReceiveStock || false,
       });
     }
   }, [company]);
@@ -258,164 +238,6 @@ export default function CompanyInfo() {
                 />
               </div>
             )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="pb-4">
-            <CardTitle className="text-base flex items-center gap-2">
-              <Package className="h-4 w-4 text-amber-600" />
-              วิธีคำนวณต้นทุนสินค้า
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <p className="text-xs text-muted-foreground">เลือกวิธีคำนวณต้นทุนสินค้าตามมาตรฐานการบัญชีไทย (TAS 2) ระบบจะใช้วิธีนี้ในรายงานสต๊อกการ์ดและรายงานมูลค่าสินค้าคงเหลือ</p>
-            <div className="flex flex-col md:flex-row gap-3">
-              <button
-                type="button"
-                onClick={() => setForm(prev => ({ ...prev, inventoryCostingMethod: "moving_average" }))}
-                className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.inventoryCostingMethod === "moving_average" ? "border-amber-400 bg-amber-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                data-testid="btn-costing-moving-average"
-              >
-                <div className="flex items-center gap-2 mb-1">
-                  <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.inventoryCostingMethod === "moving_average" ? "border-amber-500" : "border-gray-300"}`}>
-                    {form.inventoryCostingMethod === "moving_average" && <div className="w-2 h-2 rounded-full bg-amber-500" />}
-                  </div>
-                  <span className={`text-sm font-semibold ${form.inventoryCostingMethod === "moving_average" ? "text-amber-700" : "text-gray-500"}`}>ถัวเฉลี่ยเคลื่อนที่</span>
-                </div>
-                <p className="text-xs text-muted-foreground ml-6">Moving Average — คำนวณต้นทุนเฉลี่ยใหม่ทุกครั้งที่รับสินค้าเข้า (นิยมใช้มากที่สุด)</p>
-              </button>
-              <button
-                type="button"
-                onClick={() => setForm(prev => ({ ...prev, inventoryCostingMethod: "fifo" }))}
-                className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.inventoryCostingMethod === "fifo" ? "border-blue-400 bg-blue-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                data-testid="btn-costing-fifo"
-              >
-                <div className="flex items-center gap-2 mb-1">
-                  <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.inventoryCostingMethod === "fifo" ? "border-blue-500" : "border-gray-300"}`}>
-                    {form.inventoryCostingMethod === "fifo" && <div className="w-2 h-2 rounded-full bg-blue-500" />}
-                  </div>
-                  <span className={`text-sm font-semibold ${form.inventoryCostingMethod === "fifo" ? "text-blue-700" : "text-gray-500"}`}>เข้าก่อนออกก่อน</span>
-                </div>
-                <p className="text-xs text-muted-foreground ml-6">FIFO — สินค้าที่ซื้อเข้ามาก่อนจะถูกขายออกก่อน เหมาะกับสินค้าที่มีอายุ</p>
-              </button>
-              <button
-                type="button"
-                onClick={() => setForm(prev => ({ ...prev, inventoryCostingMethod: "specific" }))}
-                className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.inventoryCostingMethod === "specific" ? "border-purple-400 bg-purple-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                data-testid="btn-costing-specific"
-              >
-                <div className="flex items-center gap-2 mb-1">
-                  <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.inventoryCostingMethod === "specific" ? "border-purple-500" : "border-gray-300"}`}>
-                    {form.inventoryCostingMethod === "specific" && <div className="w-2 h-2 rounded-full bg-purple-500" />}
-                  </div>
-                  <span className={`text-sm font-semibold ${form.inventoryCostingMethod === "specific" ? "text-purple-700" : "text-gray-500"}`}>ระบุเฉพาะเจาะจง</span>
-                </div>
-                <p className="text-xs text-muted-foreground ml-6">Specific ID — ใช้ต้นทุนจริงของสินค้าแต่ละชิ้น เหมาะกับสินค้ามูลค่าสูง</p>
-              </button>
-            </div>
-            <div className="pt-4 border-t">
-              <h4 className="text-sm font-semibold text-gray-700 flex items-center gap-2">
-                <span>📋</span> วิธีบันทึกบัญชีสินค้าคงเหลือ
-              </h4>
-              <p className="text-xs text-muted-foreground mb-3">เลือกวิธีบันทึกบัญชีสินค้าคงเหลือ — ระบบ Perpetual จะบันทึก Dr. ต้นทุนขาย / Cr. สินค้าคงเหลือ อัตโนมัติทุกครั้งที่มีการขาย/เบิกสินค้า</p>
-              <div className="flex gap-3">
-                <button
-                  type="button"
-                  onClick={() => setForm(prev => ({ ...prev, inventoryAccountingMethod: "none" }))}
-                  className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.inventoryAccountingMethod === "none" ? "border-gray-400 bg-gray-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                >
-                  <div className="flex items-center gap-2 mb-1">
-                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.inventoryAccountingMethod === "none" ? "border-gray-500" : "border-gray-300"}`}>
-                      {form.inventoryAccountingMethod === "none" && <div className="w-2 h-2 rounded-full bg-gray-500" />}
-                    </div>
-                    <span className={`text-sm font-semibold ${form.inventoryAccountingMethod === "none" ? "text-gray-700" : "text-gray-500"}`}>ไม่บันทึกอัตโนมัติ</span>
-                  </div>
-                  <p className="text-xs text-gray-500 ml-6">บันทึกบัญชีสินค้าแยกเอง</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm(prev => ({ ...prev, inventoryAccountingMethod: "perpetual" }))}
-                  className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.inventoryAccountingMethod === "perpetual" ? "border-green-400 bg-green-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                >
-                  <div className="flex items-center gap-2 mb-1">
-                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.inventoryAccountingMethod === "perpetual" ? "border-green-500" : "border-gray-300"}`}>
-                      {form.inventoryAccountingMethod === "perpetual" && <div className="w-2 h-2 rounded-full bg-green-500" />}
-                    </div>
-                    <span className={`text-sm font-semibold ${form.inventoryAccountingMethod === "perpetual" ? "text-green-700" : "text-gray-500"}`}>Perpetual</span>
-                  </div>
-                  <p className="text-xs text-gray-500 ml-6">บันทึก COGS อัตโนมัติทุกครั้งที่ขาย/เบิก</p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm(prev => ({ ...prev, inventoryAccountingMethod: "periodic" }))}
-                  className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.inventoryAccountingMethod === "periodic" ? "border-orange-400 bg-orange-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                >
-                  <div className="flex items-center gap-2 mb-1">
-                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.inventoryAccountingMethod === "periodic" ? "border-orange-500" : "border-gray-300"}`}>
-                      {form.inventoryAccountingMethod === "periodic" && <div className="w-2 h-2 rounded-full bg-orange-500" />}
-                    </div>
-                    <span className={`text-sm font-semibold ${form.inventoryAccountingMethod === "periodic" ? "text-orange-700" : "text-gray-500"}`}>Periodic</span>
-                  </div>
-                  <p className="text-xs text-gray-500 ml-6">บันทึกต้นทุนขายเฉพาะปลายงวด</p>
-                </button>
-              </div>
-            </div>
-
-            <div className="pt-4 border-t">
-              <h4 className="text-sm font-semibold text-gray-700 flex items-center gap-2">
-                <span>📦</span> เอกสารนำเข้าสต๊อก
-              </h4>
-              <p className="text-xs text-muted-foreground mb-3">เลือกว่าจะใช้เอกสารไหนเป็นตัวเพิ่มจำนวนสินค้าในคลัง</p>
-              <div className="flex gap-3">
-                <button
-                  type="button"
-                  onClick={() => setForm(prev => ({ ...prev, stockEntrySource: "gr" }))}
-                  className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.stockEntrySource === "gr" ? "border-cyan-400 bg-cyan-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                  data-testid="btn-stock-entry-gr"
-                >
-                  <div className="flex items-center gap-2 mb-1">
-                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.stockEntrySource === "gr" ? "border-cyan-500" : "border-gray-300"}`}>
-                      {form.stockEntrySource === "gr" && <div className="w-2 h-2 rounded-full bg-cyan-500" />}
-                    </div>
-                    <span className={`text-sm font-semibold ${form.stockEntrySource === "gr" ? "text-cyan-700" : "text-gray-500"}`}>ใบรับสินค้า (GR)</span>
-                  </div>
-                  <p className="text-xs text-gray-500 ml-6">อนุมัติ GR = สินค้าเข้าคลัง (แนะนำ)</p>
-                </button>
-                {hasPurchasesModule && (
-                <button
-                  type="button"
-                  onClick={() => setForm(prev => ({ ...prev, stockEntrySource: "purchase_invoice" }))}
-                  className={`flex-1 rounded-lg border-2 p-4 text-left transition-all ${form.stockEntrySource === "purchase_invoice" ? "border-indigo-400 bg-indigo-50 shadow-sm" : "border-gray-200 bg-white hover:border-gray-300"}`}
-                  data-testid="btn-stock-entry-pi"
-                >
-                  <div className="flex items-center gap-2 mb-1">
-                    <div className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${form.stockEntrySource === "purchase_invoice" ? "border-indigo-500" : "border-gray-300"}`}>
-                      {form.stockEntrySource === "purchase_invoice" && <div className="w-2 h-2 rounded-full bg-indigo-500" />}
-                    </div>
-                    <span className={`text-sm font-semibold ${form.stockEntrySource === "purchase_invoice" ? "text-indigo-700" : "text-gray-500"}`}>เอกสารซื้อ (AP)</span>
-                  </div>
-                  <p className="text-xs text-gray-500 ml-6">บันทึกซื้อ = สินค้าเข้าคลังอัตโนมัติ</p>
-                </button>
-                )}
-              </div>
-            </div>
-
-            <div className="pt-4 border-t">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h4 className="text-sm font-semibold text-gray-700 flex items-center gap-2">
-                    <span>🛒</span> รับสต็อกอัตโนมัติ (E-Commerce)
-                  </h4>
-                  <p className="text-xs text-muted-foreground mt-1">เมื่อ import/sync ออเดอร์จาก e-commerce จะสร้างใบรับสินค้า (GR) และเพิ่มสต็อกให้อัตโนมัติ</p>
-                </div>
-                <Switch
-                  checked={form.ecomAutoReceiveStock}
-                  onCheckedChange={(checked) => setForm(prev => ({ ...prev, ecomAutoReceiveStock: checked }))}
-                  data-testid="switch-ecom-auto-receive"
-                />
-              </div>
-            </div>
           </CardContent>
         </Card>
 

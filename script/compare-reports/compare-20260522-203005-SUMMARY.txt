@@ -1,0 +1,6 @@
+﻿# Compare: etax-cursor/main  vs  etaxcenter/main
+# Generated: 2026-05-22T20:30:05.7693568+07:00
+
+LEFT  (etax-cursor/main) = 25dcfe98ac8a85638a0cabda1bd5f48a5c830809
+RIGHT (etaxcenter/main) = 993468a088b19c5510516e4a909b611bb2867518
+

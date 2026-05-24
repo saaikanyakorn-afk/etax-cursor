@@ -10,6 +10,49 @@ import {
   normalizePaymentMethodDirection,
   type PaymentMethodDirection,
 } from "@shared/payment-method-direction";
+import { getFormulaLookupBusinessTypes } from "@shared/accounting-formula-scope";
+
+export async function findActiveCompanyFormula(
+  companyId: number,
+  documentType: string,
+  companyBusinessType: string,
+  opts?: { overrideBusinessType?: string | null; formulaId?: number | null },
+): Promise<typeof accountingFormulas.$inferSelect | null> {
+  if (opts?.formulaId) {
+    const rows = await db.select().from(accountingFormulas)
+      .where(and(
+        eq(accountingFormulas.id, opts.formulaId),
+        eq(accountingFormulas.companyId, companyId),
+        eq(accountingFormulas.active, true),
+      ));
+    return rows[0] || null;
+  }
+
+  const lookupTypes = getFormulaLookupBusinessTypes(companyBusinessType, opts?.overrideBusinessType);
+  const docTypes =
+    documentType === "expense" ? ["expense", "purchase"]
+      : documentType === "purchase" ? ["purchase", "expense"]
+        : [documentType];
+
+  for (const docType of docTypes) {
+    for (const bizType of lookupTypes) {
+      const rows = await db.select().from(accountingFormulas)
+        .where(and(
+          eq(accountingFormulas.companyId, companyId),
+          eq(accountingFormulas.documentType, docType),
+          eq(accountingFormulas.businessType, bizType),
+          eq(accountingFormulas.active, true),
+        ));
+      if (rows.length > 0) {
+        if (docType !== documentType || bizType !== lookupTypes[0]) {
+          console.log(`[AutoJournal] Formula resolved docType=${docType} bizType=${bizType} (requested ${documentType})`);
+        }
+        return rows[0];
+      }
+    }
+  }
+  return null;
+}
 
 export async function checkClosedPeriod(companyId: number, entryDate: string): Promise<{ blocked: boolean; message: string }> {
   const d = new Date(entryDate);
@@ -336,25 +379,12 @@ async function _createAutoJournalEntryInner(params: AutoJournalParams): Promise<
   const isStandaloneReceipt = documentType === "receipt" && !linkedInvoiceId;
   const isLinkedReceipt = documentType === "receipt" && !!linkedInvoiceId;
   const isServiceType = businessType === "service" || businessType === "accounting" || businessType === "accounting_firm" || businessType === "mixed";
-  const formulaBusinessType = overrideBusinessType || ((businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType);
-
-  let dbFormulas: typeof accountingFormulas.$inferSelect[] = [];
-  if (formulaId) {
-    dbFormulas = await db.select().from(accountingFormulas)
-      .where(and(eq(accountingFormulas.id, formulaId), eq(accountingFormulas.companyId, companyId), eq(accountingFormulas.active, true)));
-    if (dbFormulas.length > 0) dbFormulas = [dbFormulas[0]];
-  } else {
-    dbFormulas = await db.select().from(accountingFormulas)
-      .where(and(eq(accountingFormulas.companyId, companyId), eq(accountingFormulas.documentType, documentType), eq(accountingFormulas.businessType, formulaBusinessType), eq(accountingFormulas.active, true)));
-    if (dbFormulas.length === 0 && (documentType === "expense" || documentType === "purchase")) {
-      const altType = documentType === "expense" ? "purchase" : "expense";
-      dbFormulas = await db.select().from(accountingFormulas)
-        .where(and(eq(accountingFormulas.companyId, companyId), eq(accountingFormulas.documentType, altType), eq(accountingFormulas.businessType, formulaBusinessType), eq(accountingFormulas.active, true)));
-      if (dbFormulas.length > 0) {
-        console.log(`[AutoJournal] Formula found with altType=${altType} for bizType=${formulaBusinessType} (original docType=${documentType})`);
-      }
-    }
-  }
+  const resolvedFormula = await findActiveCompanyFormula(companyId, documentType, businessType, {
+    overrideBusinessType,
+    formulaId,
+  });
+  const formulaBusinessType = resolvedFormula?.businessType
+    || getFormulaLookupBusinessTypes(businessType, overrideBusinessType)[0];
 
   let formulaLines: { accountCode: string; accountName: string; direction: string; sortOrder: number }[] = [];
   let noJournalEntry = false;
@@ -368,6 +398,7 @@ async function _createAutoJournalEntryInner(params: AutoJournalParams): Promise<
       trading: { code: "4001000", name: "รายได้จากการขายสินค้า" },
       ecommerce: { code: "4011000", name: "รายได้จากการขายออนไลน์" },
       online_shop: { code: "4011000", name: "รายได้จากการขายออนไลน์" },
+      restaurant: { code: "4021000", name: "รายได้ขายอาหาร" },
       mixed: { code: "4100100", name: "รายได้" },
     };
     const revInfo = revenueMap[businessType] || revenueMap.mixed;
@@ -389,8 +420,8 @@ async function _createAutoJournalEntryInner(params: AutoJournalParams): Promise<
         { accountCode: vatCode, accountName: "ภาษีขาย", direction: "credit", sortOrder: 3 },
       ];
     }
-  } else if (dbFormulas.length > 0) {
-    const formula = dbFormulas[0];
+  } else if (resolvedFormula) {
+    const formula = resolvedFormula;
     noJournalEntry = formula.noJournalEntry === true;
     if (!noJournalEntry) {
       const lines = await db.select().from(accountingFormulaLines)
@@ -1539,7 +1570,7 @@ export async function deductStockBundleAware(
         const stock = await storage.adjustStock(
           companyId, pid, String(-item.qty), "sale_deduct",
           docNo, referenceType, referenceId,
-          { unitCost: unitPrice, totalCost, referenceNo: docNo, createdBy }
+          { unitCost: unitPrice, totalCost, referenceNo: docNo, createdBy, warehouseId: wid }
         );
         if (wid) await upsertWarehouseStockLevel(companyId, pid, wid, -item.qty);
         results.push({ productId: pid, deducted: String(-item.qty), stock });
@@ -1549,4 +1580,31 @@ export async function deductStockBundleAware(
     }
   }
   return results;
+}
+
+export type StockDeductLine = {
+  productId: number | null;
+  qty: number;
+  warehouseId?: number | null;
+  unitPrice?: string;
+  productName?: string;
+};
+
+/** ตัดสต๊อกเฉพาะใบกำกับภาษี — IV เป็นลูกหนี้ ไม่ตัดสต๊อก */
+export async function applyTaxInvoiceStockDeduction(
+  companyId: number,
+  taxInvoiceId: number,
+  items: StockDeductLine[],
+  docLabel: string,
+  userId?: number,
+  prevWarehouseItems?: StockDeductLine[],
+): Promise<{ productId: number; deducted: string; stock: any }[]> {
+  const triggers = await getInventoryTriggers(companyId);
+  const prev = prevWarehouseItems || [];
+  await db.transaction(async (tx) => {
+    await deleteStockMovementsForDoc(tx, "tax_invoice", taxInvoiceId);
+  });
+  if (prev.length > 0) await reverseWarehouseStockBundleAware(prev, companyId);
+  if (!triggers.invoice_deduct || items.length === 0) return [];
+  return deductStockBundleAware(items, companyId, docLabel, "tax_invoice", taxInvoiceId, userId);
 }

@@ -27,6 +27,7 @@ import {
   AlertDialogCancel,
 } from "@/components/ui/alert-dialog";
 import { apiRequest } from "@/lib/queryClient";
+import { invalidateInventoryStockQueries } from "@/lib/invalidate-inventory-queries";
 import { DatePicker, toDisplayDate } from "@/components/ui/date-picker";
 import type { DateFormat } from "@/components/ui/date-picker";
 import type { Contact, Product } from "@shared/schema";
@@ -36,6 +37,8 @@ import { useDbdLookup } from "@/hooks/use-dbd-lookup";
 import MultiFileAttachment from "@/components/multi-file-attachment";
 import { toLocalDateStr } from "@/lib/utils";
 import { usePrefixOptions } from "@/hooks/use-prefix-options";
+import { DocProductLinePicker } from "@/components/doc-product-line-picker";
+import { DocLineItemActions } from "@/components/doc-line-items-layout";
 
 import { useDateSettings } from "@/hooks/use-date-settings";
 interface APItemForm {
@@ -162,8 +165,6 @@ export default function PurchaseInvoice() {
   const [vendorCodeSearch, setVendorCodeSearch] = useState<string | null>(null);
   const [showVendorCodeDropdown, setShowVendorCodeDropdown] = useState(false);
   const [items, setItems] = useState<APItemForm[]>([emptyItem()]);
-  const [productSearches, setProductSearches] = useState<Record<number, string>>({});
-  const [showProductDropdown, setShowProductDropdown] = useState<Record<number, boolean>>({});
   const [editingPriceIdx, setEditingPriceIdx] = useState<number | null>(null);
   const [discountMode, setDiscountMode] = useState<"amount" | "percent">("amount");
   const [loaded, setLoaded] = useState(false);
@@ -388,7 +389,7 @@ export default function PurchaseInvoice() {
                 vatType: it.vatType || "vat7",
                 accountCode: it.accountCode || "",
                 accountName: it.accountName || "",
-                warehouseId: it.warehouseId || undefined,
+                warehouseId: it.warehouseId != null ? Number(it.warehouseId) : (it.warehouse_id != null ? Number(it.warehouse_id) : undefined),
               })));
             }
           }
@@ -454,7 +455,7 @@ export default function PurchaseInvoice() {
                 vatType: it.vatType || "vat7",
                 accountCode: it.accountCode || "",
                 accountName: it.accountName || "",
-                warehouseId: it.warehouseId || undefined,
+                warehouseId: it.warehouseId != null ? Number(it.warehouseId) : (it.warehouse_id != null ? Number(it.warehouse_id) : undefined),
               })));
             }
 
@@ -511,6 +512,7 @@ export default function PurchaseInvoice() {
     onSuccess: (result: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-invoices"] });
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-deposits/available"] });
+      invalidateInventoryStockQueries(queryClient);
       toast({ title: "สร้างเอกสารซื้อสำเร็จ", variant: "success" as any });
       if (result?.journalResult?.skipped) {
         toast({ title: "ไม่ได้สร้างรายการบัญชี", description: result.journalResult.reason, variant: "destructive" });
@@ -538,6 +540,7 @@ export default function PurchaseInvoice() {
     onSuccess: (result: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-invoices"] });
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-deposits/available"] });
+      invalidateInventoryStockQueries(queryClient);
       toast({ title: "อัพเดทเอกสารซื้อสำเร็จ", variant: "success" as any });
       if (result?.journalResult?.skipped) {
         toast({ title: "ไม่ได้สร้างรายการบัญชี", description: result.journalResult.reason, variant: "destructive" });
@@ -553,6 +556,7 @@ export default function PurchaseInvoice() {
     },
     onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-invoices"] });
+      invalidateInventoryStockQueries(queryClient);
       const newStatus = data.status || "approved";
       setForm(p => ({ ...p, status: newStatus }));
       const statusLabels: Record<string, string> = { approved: "อนุมัติแล้ว", cancelled: "ยกเลิกแล้ว", paid: "ชำระแล้ว" };
@@ -856,6 +860,7 @@ export default function PurchaseInvoice() {
         savedDoc = await res.json();
       }
       queryClient.invalidateQueries({ queryKey: ["/api/purchase-invoices"] });
+      invalidateInventoryStockQueries(queryClient);
       toast({ title: "บันทึกเอกสารซื้อสำเร็จ", variant: "success" as any });
       const params = new URLSearchParams({
         vendorId: String(savedDoc.vendorId || ""),
@@ -1232,8 +1237,8 @@ export default function PurchaseInvoice() {
               </table>
             </div>
 
-            <div className="border rounded overflow-visible doc-items-table">
-              <table className="w-full text-sm" style={{tableLayout:"fixed"}}>
+            <div className="border rounded overflow-visible -mx-2 sm:mx-0 doc-items-table">
+              <table className="w-full text-sm" style={{tableLayout:"fixed", minWidth:"720px"}}>
                 <colgroup>
                   <col style={{width:"3%"}} />
                   <col style={{width:"12%"}} />
@@ -1271,76 +1276,40 @@ export default function PurchaseInvoice() {
                 </thead>
                 <tbody>
                   {items.map((item, idx) => (
-                    <tr key={idx} className="border-b border-slate-300 group" data-testid={`row-item-${idx}`}>
-                      <td className="text-center text-xs py-1 px-1 text-slate-400">{idx + 1}</td>
-                      <td className="py-1 px-1">
-                        <div className="relative">
-                          <div className="flex items-center gap-1">
-                            <Package className="h-3 w-3 text-slate-400 flex-shrink-0" />
-                            <Input
-                              data-testid={`input-item-code-${idx}`}
-                              value={productSearches[idx] !== undefined ? productSearches[idx] : item.productCode}
-                              onChange={e => {
-                                setProductSearches(p => ({ ...p, [idx]: e.target.value }));
-                                setShowProductDropdown(p => ({ ...p, [idx]: true }));
-                              }}
-                              onFocus={() => setShowProductDropdown(p => ({ ...p, [idx]: true }))}
-                              onBlur={() => setTimeout(() => setShowProductDropdown(p => ({ ...p, [idx]: false })), 200)}
-                              className="h-7 text-xs border-dashed flex-1"
-                              placeholder="รหัส"
-                            />
-                          </div>
-                          {showProductDropdown[idx] && (() => {
-                            const sv = (productSearches[idx] || "").toLowerCase();
-                            const filtered = products.filter(p =>
-                              p.active !== false && (
-                              (p.code || "").toLowerCase().includes(sv) ||
-                              p.name.toLowerCase().includes(sv))
-                            );
-                            if (filtered.length === 0) return null;
-                            return (
-                              <div className="absolute z-50 top-full left-0 mt-1 bg-white border rounded-md shadow-lg max-h-48 overflow-y-auto min-w-[240px]">
-                                {filtered.slice(0, 10).map(p => (
-                                  <button key={p.id} className="w-full text-left px-3 py-2 text-xs hover:bg-sky-50 border-b last:border-b-0"
-                                    onMouseDown={e => { e.preventDefault(); handleProductSelect(idx, String(p.id)); setProductSearches(ps => { const n = { ...ps }; delete n[idx]; return n; }); setShowProductDropdown(ps => ({ ...ps, [idx]: false })); }}>
-                                    <span className="font-medium">{p.code}</span>
-                                    <span className="text-slate-500 ml-1.5">{p.name}</span>
-                                  </button>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                        </div>
+                    <tr key={idx} className="align-top hover:bg-sky-50/30 border-b border-slate-300" data-testid={`row-item-${idx}`}>
+                      <td className="text-center text-xs text-slate-500 pt-3 px-1">{idx + 1}</td>
+                      <DocProductLinePicker
+                        idx={idx}
+                        products={products}
+                        productCode={item.productCode || ""}
+                        productName={item.productName || ""}
+                        codeTestId={`input-item-code-${idx}`}
+                        nameTestId={`input-item-name-${idx}`}
+                        onProductCodeChange={(val) => updateItem(idx, "productCode", val)}
+                        onProductNameChange={(val) => updateItem(idx, "productName", val)}
+                        onSelectProduct={(id) => handleProductSelect(idx, String(id))}
+                        onDuplicate={() => duplicateItem(idx)}
+                      />
+                      <td className="px-1 pt-1.5">
+                        <Input data-testid={`input-item-qty-${idx}`} inputMode="decimal" value={item.qty} onChange={e => { const v = e.target.value; if (/^\d*\.?\d*$/.test(v)) updateItem(idx, "qty", v); }} className="h-9 text-sm text-center border-dashed w-full min-w-0 px-1" />
                       </td>
-                      <td className="py-1 px-1">
-                        <textarea
-                          data-testid={`input-item-name-${idx}`}
-                          value={item.productName}
-                          onChange={e => updateItem(idx, "productName", e.target.value)}
-                          className="w-full text-xs border border-dashed rounded px-2 py-1 resize-none focus:outline-none focus:ring-1 focus:ring-sky-300 min-h-[28px]"
-                          rows={1}
-                        />
-                        
-                      </td>
-                      <td className="py-1 px-1">
-                        <Input data-testid={`input-item-qty-${idx}`} value={item.qty} onChange={e => updateItem(idx, "qty", e.target.value)} className="h-7 text-xs border-dashed text-center" />
-                      </td>
-                      <td className="py-1 px-1">
+                      <td className="px-1 pt-1.5">
                         <Input
                           data-testid={`input-item-price-${idx}`}
-                          value={editingPriceIdx === idx ? item.unitPrice : fmt(item.unitPrice)}
+                          inputMode="decimal"
+                          value={editingPriceIdx === idx ? item.unitPrice : (parseFloat(item.unitPrice || "0") > 0 ? fmt(item.unitPrice) : item.unitPrice)}
                           onFocus={() => setEditingPriceIdx(idx)}
                           onBlur={() => setEditingPriceIdx(null)}
-                          onChange={e => updateItem(idx, "unitPrice", e.target.value)}
-                          className="h-7 text-xs border-dashed text-right"
+                          onChange={e => { const v = e.target.value; if (/^\d*\.?\d*$/.test(v)) updateItem(idx, "unitPrice", v); }}
+                          className="h-9 text-sm text-right border-dashed w-full min-w-0 px-1"
                         />
                       </td>
-                      <td className="py-1 px-1">
-                        <Input data-testid={`input-item-discount-${idx}`} value={item.discount} onChange={e => updateItem(idx, "discount", e.target.value)} className="h-7 text-xs border-dashed text-center" placeholder="0 หรือ 0%" />
+                      <td className="px-1 pt-1.5">
+                        <Input data-testid={`input-item-discount-${idx}`} value={item.discount} onChange={e => { const v = e.target.value; if (/^\d*\.?\d*%?$/.test(v)) updateItem(idx, "discount", v); }} className="h-9 text-sm text-right border-dashed w-full min-w-0 px-1" placeholder="0" />
                       </td>
                       <td className="py-1 px-1">
                         <Select value={item.vatType} onValueChange={v => updateItem(idx, "vatType", v)}>
-                          <SelectTrigger className="h-7 text-[10px] border-dashed px-1">
+                          <SelectTrigger className="h-9 text-sm border-dashed px-1" data-testid={`select-vat-${idx}`}>
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -1352,37 +1321,40 @@ export default function PurchaseInvoice() {
                         </Select>
                       </td>
                       {warehouses.length > 1 && (
-                        <td className="py-1 px-1">
+                        <td className="px-1 pt-1.5">
                           <select
                             data-testid={`select-warehouse-${idx}`}
-                            value={item.warehouseId || ""}
+                            value={item.warehouseId != null ? String(item.warehouseId) : ""}
                             onChange={e => { const newItems = [...items]; newItems[idx] = { ...newItems[idx], warehouseId: e.target.value ? Number(e.target.value) : undefined }; setItems(newItems); }}
-                            className="h-7 text-xs border border-dashed rounded px-1 w-full min-w-[80px]"
+                            className="h-9 text-xs border border-dashed rounded w-full px-1 bg-transparent min-w-[80px]"
                           >
-                            <option value="">-</option>
+                            <option value="">-- คลัง --</option>
                             {warehouses.map((w: any) => (
-                              <option key={w.id} value={w.id}>{w.name}</option>
+                              <option key={w.id} value={String(w.id)}>{w.name}</option>
                             ))}
                           </select>
                         </td>
                       )}
-                      <td className="py-1 px-1 text-right text-xs font-medium">{fmt(item.total)}</td>
-                      <td className="py-1 px-1">
-                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100">
-                          <button onClick={() => duplicateItem(idx)} className="p-1 hover:bg-slate-100 rounded" title="คัดลอก"><Copy className="h-3 w-3 text-slate-400" /></button>
-                          <button onClick={() => removeItem(idx)} className="p-1 hover:bg-red-50 rounded" title="ลบ"><Trash2 className="h-3 w-3 text-red-400" /></button>
-                        </div>
+                      <td className="text-right pt-3 px-1">
+                        {priceMode === "included" && item.vatType === "vat7" ? (
+                          <span className="text-sm font-normal text-slate-800">{fmt((parseFloat(item.total || "0") / 1.07).toFixed(2))}</span>
+                        ) : (
+                          <span className="text-sm font-normal text-slate-800">{fmt(item.total)}</span>
+                        )}
                       </td>
+                      <DocLineItemActions
+                        onRemove={() => removeItem(idx)}
+                        disableRemove={items.length === 1}
+                      />
                     </tr>
                   ))}
                 </tbody>
               </table>
-              <div className="px-2 py-1 border-t">
-                <button data-testid="button-add-item" onClick={addItem} className="flex items-center gap-1.5 text-sm text-green-600 hover:text-green-700 font-medium px-2 py-1.5 hover:bg-green-50 rounded">
-                  <Plus className="h-4 w-4" /> เพิ่มรายการ
-                </button>
-              </div>
             </div>
+
+            <button data-testid="button-add-item" onClick={addItem} className="flex items-center gap-1.5 text-sm text-green-600 hover:text-green-700 font-medium px-2 py-1.5 hover:bg-green-50 rounded">
+              <Plus className="h-4 w-4" /> เพิ่มรายการ
+            </button>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-3">

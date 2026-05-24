@@ -19,6 +19,7 @@ import { DatePicker, toDisplayDate } from "@/components/ui/date-picker";
 import type { DateFormat } from "@/components/ui/date-picker";
 import type { Contact, Product } from "@shared/schema";
 import { toLocalDateStr } from "@/lib/utils";
+import { DocProductLinePicker } from "@/components/doc-product-line-picker";
 
 import { useDateSettings } from "@/hooks/use-date-settings";
 interface BidItemForm {
@@ -107,8 +108,6 @@ export default function BidComparison() {
   const [showVendorCodeDropdown, setShowVendorCodeDropdown] = useState(false);
   const [items, setItems] = useState<BidItemForm[]>([emptyItem()]);
   const [bidVendors, setBidVendors] = useState<BidVendorForm[]>([emptyVendor(), emptyVendor(), emptyVendor()]);
-  const [productSearches, setProductSearches] = useState<Record<number, string>>({});
-  const [showProductDropdown, setShowProductDropdown] = useState<Record<number, boolean>>({});
   const [loaded, setLoaded] = useState(false);
 
   const { data: contacts = [] } = useQuery<Contact[]>({
@@ -716,61 +715,24 @@ export default function BidComparison() {
                 </thead>
                 <tbody>
                   {items.map((item, idx) => (
-                    <tr key={idx} className="border-b group" data-testid={`row-item-${idx}`}>
-                      <td className="text-center text-xs py-1 px-1 text-slate-400">{idx + 1}</td>
-                      <td className="py-1 px-1">
-                        <div className="relative">
-                          <div className="flex items-center gap-1">
-                            <Package className="h-3 w-3 text-slate-400 flex-shrink-0" />
-                            <Input
-                              data-testid={`input-item-code-${idx}`}
-                              value={productSearches[idx] !== undefined ? productSearches[idx] : item.productCode}
-                              onChange={e => {
-                                setProductSearches(p => ({ ...p, [idx]: e.target.value }));
-                                setShowProductDropdown(p => ({ ...p, [idx]: true }));
-                              }}
-                              onFocus={() => setShowProductDropdown(p => ({ ...p, [idx]: true }))}
-                              onBlur={() => setTimeout(() => setShowProductDropdown(p => ({ ...p, [idx]: false })), 200)}
-                              className="h-7 text-xs border-dashed flex-1"
-                              placeholder="รหัส"
-                            />
-                          </div>
-                          {showProductDropdown[idx] && (() => {
-                            const sv = (productSearches[idx] || "").toLowerCase();
-                            const filtered = products.filter(p =>
-                              p.active !== false && (
-                              (p.code || "").toLowerCase().includes(sv) ||
-                              p.name.toLowerCase().includes(sv))
-                            );
-                            if (filtered.length === 0) return null;
-                            return (
-                              <div className="absolute z-50 top-full left-0 mt-1 bg-white border rounded-md shadow-lg max-h-48 overflow-y-auto min-w-[240px]">
-                                {filtered.slice(0, 10).map(p => (
-                                  <button key={p.id} className="w-full text-left px-3 py-2 text-xs hover:bg-sky-50 border-b last:border-b-0"
-                                    onMouseDown={e => { e.preventDefault(); handleProductSelect(idx, String(p.id)); setProductSearches(ps => { const n = { ...ps }; delete n[idx]; return n; }); setShowProductDropdown(ps => ({ ...ps, [idx]: false })); }}>
-                                    <span className="font-medium">{p.code}</span>
-                                    <span className="text-slate-500 ml-1.5">{p.name}</span>
-                                  </button>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                        </div>
+                    <tr key={idx} className="align-top hover:bg-sky-50/30 border-b border-slate-300" data-testid={`row-item-${idx}`}>
+                      <td className="text-center text-xs text-slate-500 pt-3 px-1">{idx + 1}</td>
+                      <DocProductLinePicker
+                        idx={idx}
+                        products={products}
+                        productCode={item.productCode || ""}
+                        productName={item.productName || ""}
+                        codeTestId={`input-item-code-${idx}`}
+                        nameTestId={`input-item-name-${idx}`}
+                        onProductCodeChange={(val) => updateItem(idx, "productCode", val)}
+                        onProductNameChange={(val) => updateItem(idx, "productName", val)}
+                        onSelectProduct={(id) => handleProductSelect(idx, String(id))}
+                      />
+                      <td className="px-1 pt-1.5">
+                        <Input data-testid={`input-item-qty-${idx}`} inputMode="decimal" value={item.qty} onChange={e => { const v = e.target.value; if (/^\d*\.?\d*$/.test(v)) updateItem(idx, "qty", v); }} className="h-9 text-sm text-center border-dashed w-full min-w-0 px-1" />
                       </td>
-                      <td className="py-1 px-1">
-                        <textarea
-                          data-testid={`input-item-name-${idx}`}
-                          value={item.productName}
-                          onChange={e => updateItem(idx, "productName", e.target.value)}
-                          className="w-full text-xs border border-dashed rounded px-2 py-1 resize-none focus:outline-none focus:ring-1 focus:ring-sky-300 min-h-[28px]"
-                          rows={1}
-                        />
-                      </td>
-                      <td className="py-1 px-1">
-                        <Input data-testid={`input-item-qty-${idx}`} value={item.qty} onChange={e => updateItem(idx, "qty", e.target.value)} className="h-7 text-xs border-dashed text-center" />
-                      </td>
-                      <td className="py-1 px-1">
-                        <Input data-testid={`input-item-unit-${idx}`} value={item.unit} onChange={e => updateItem(idx, "unit", e.target.value)} className="h-7 text-xs border-dashed text-center" />
+                      <td className="px-1 pt-1.5">
+                        <Input data-testid={`input-item-unit-${idx}`} value={item.unit} onChange={e => updateItem(idx, "unit", e.target.value)} className="h-9 text-sm text-center border-dashed w-full min-w-0 px-1" />
                       </td>
                       <td className="py-1 px-1">
                         <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100">

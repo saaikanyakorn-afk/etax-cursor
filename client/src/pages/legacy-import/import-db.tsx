@@ -161,7 +161,7 @@ export default function ImportToDbPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold" data-testid="text-page-title">นำเข้าข้อมูล → ฐานข้อมูล</h1>
-            <p className="text-sm text-gray-500">Upload CSV หรือ ZIP จาก TRCloud → วิเคราะห์ → บันทึกลงฐานข้อมูล</p>
+            <p className="text-sm text-gray-500">อัปโหลด CSV หรือ ZIP จากโปรแกรมเดิม → วิเคราะห์ → บันทึกลงฐานข้อมูล</p>
           </div>
         </div>
 
@@ -431,7 +431,7 @@ export default function ImportToDbPage() {
                   <p className="font-medium mb-1">วิธีใช้งาน</p>
                   <ol className="list-decimal ml-4 space-y-1 text-blue-700">
                     <li>เลือกโหมด ZIP หรือ CSV (แนะนำ ZIP เพราะสะดวกกว่า)</li>
-                    <li>Upload ไฟล์ ZIP/CSV จาก TRCloud ของลูกค้า</li>
+                    <li>อัปโหลดไฟล์ ZIP/CSV จากโปรแกรมเดิมของลูกค้า</li>
                     <li>กด "วิเคราะห์ข้อมูล" เพื่อตรวจสอบ</li>
                     <li>กด "นำเข้าลงฐานข้อมูล" เพื่อบันทึกข้อมูลถาวร</li>
                     <li>ไปที่ "ผังบัญชี" หรือ "คู่ค้า" เพื่อดูข้อมูลที่นำเข้า</li>

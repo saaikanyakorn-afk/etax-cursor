@@ -289,7 +289,7 @@ function DocumentDetail({ docId }: { docId: number }) {
               <div className="text-base font-bold border-2 rounded-lg px-4 py-2" style={{ color: config.color, borderColor: config.color + "60" }}>
                 {config.label}
               </div>
-              <div className="text-[10px] text-slate-400 mt-1">ข้อมูลจาก TRCloud Archive</div>
+              <div className="text-[10px] text-slate-400 mt-1">ข้อมูลจากคลังข้อมูลเดิม</div>
             </div>
           </div>
         </div>

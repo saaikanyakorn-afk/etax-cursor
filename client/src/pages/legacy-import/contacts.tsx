@@ -74,7 +74,7 @@ export default function LegacyContactsPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold" data-testid="text-page-title">คู่ค้า (Contacts)</h1>
-            <p className="text-sm text-gray-500">ข้อมูลคู่ค้าจาก TRCloud — read-only</p>
+            <p className="text-sm text-gray-500">ข้อมูลคู่ค้าจากคลังข้อมูลเดิม — อ่านอย่างเดียว</p>
           </div>
         </div>
 

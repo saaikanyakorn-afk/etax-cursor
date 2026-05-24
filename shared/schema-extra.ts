@@ -899,3 +899,296 @@ export async function runProductSplitMigration(db: any) {
     throw new Error(`[runProductSplitMigration] Phase 3 backfill failed: ${err.message}`);
   }
 }
+
+// =============================================================================
+// MES (Manufacturing Execution System) TABLES ΓÇö added 2026-05-16
+// =============================================================================
+export const mesWorkOrders = pgTable("mes_work_orders", {
+  id: serial("id").primaryKey(),
+  companyId: integer("company_id").notNull(),
+  woNo: varchar("wo_no", { length: 50 }).notNull(),
+  productName: varchar("product_name", { length: 200 }).notNull(),
+  model: varchar("model", { length: 100 }),
+  bomId: integer("bom_id"),
+  quantity: integer("quantity").notNull().default(1),
+  status: varchar("status", { length: 30 }).notNull().default("draft"),
+  notes: text("notes"),
+  createdAt: timestamp("created_at").defaultNow(),
+  createdBy: integer("created_by"),
+  createdByName: varchar("created_by_name", { length: 100 }),
+});
+
+export const mesUnits = pgTable("mes_units", {
+  id: serial("id").primaryKey(),
+  companyId: integer("company_id").notNull(),
+  workOrderId: integer("work_order_id").notNull(),
+  unitNo: integer("unit_no").notNull(),
+  masterQr: varchar("master_qr", { length: 100 }).notNull().unique(),
+  currentProcess: integer("current_process").notNull().default(0),
+  status: varchar("status", { length: 30 }).notNull().default("pending"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const mesProcessLogs = pgTable("mes_process_logs", {
+  id: serial("id").primaryKey(),
+  unitId: integer("unit_id").notNull(),
+  processNo: integer("process_no").notNull(),
+  employeeQr: varchar("employee_qr", { length: 100 }),
+  employeeName: varchar("employee_name", { length: 100 }),
+  action: varchar("action", { length: 30 }).notNull().default("complete"),
+  notes: text("notes"),
+  loggedAt: timestamp("logged_at").defaultNow(),
+});
+
+export const mesCellAssignments = pgTable("mes_cell_assignments", {
+  id: serial("id").primaryKey(),
+  unitId: integer("unit_id").notNull(),
+  cellSerial: varchar("cell_serial", { length: 100 }).notNull(),
+  slotNo: integer("slot_no"),
+  assignedAt: timestamp("assigned_at").defaultNow(),
+  assignedByQr: varchar("assigned_by_qr", { length: 100 }),
+  assignedByName: varchar("assigned_by_name", { length: 100 }),
+});
+
+export const mesBalanceRecords = pgTable("mes_balance_records", {
+  id: serial("id").primaryKey(),
+  unitId: integer("unit_id").notNull(),
+  employeeQr: varchar("employee_qr", { length: 100 }),
+  employeeName: varchar("employee_name", { length: 100 }),
+  beforeValues: jsonb("before_values"),
+  afterValues: jsonb("after_values"),
+  imageUrl: varchar("image_url", { length: 500 }),
+  notes: text("notes"),
+  recordedAt: timestamp("recorded_at").defaultNow(),
+});
+
+export async function runMesTablesMigration(db: any) {
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS mes_work_orders (
+      id SERIAL PRIMARY KEY, company_id INT NOT NULL,
+      wo_no VARCHAR(50) NOT NULL, product_name VARCHAR(200) NOT NULL,
+      model VARCHAR(100), bom_id INT, quantity INT NOT NULL DEFAULT 1,
+      status VARCHAR(30) NOT NULL DEFAULT 'draft', notes TEXT,
+      created_at TIMESTAMP DEFAULT NOW(), created_by INT, created_by_name VARCHAR(100)
+    )
+  `));
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS mes_units (
+      id SERIAL PRIMARY KEY, company_id INT NOT NULL,
+      work_order_id INT NOT NULL, unit_no INT NOT NULL,
+      master_qr VARCHAR(100) NOT NULL UNIQUE,
+      current_process INT NOT NULL DEFAULT 0,
+      status VARCHAR(30) NOT NULL DEFAULT 'pending',
+      created_at TIMESTAMP DEFAULT NOW()
+    )
+  `));
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS mes_process_logs (
+      id SERIAL PRIMARY KEY, unit_id INT NOT NULL, process_no INT NOT NULL,
+      employee_qr VARCHAR(100), employee_name VARCHAR(100),
+      action VARCHAR(30) NOT NULL DEFAULT 'complete', notes TEXT,
+      logged_at TIMESTAMP DEFAULT NOW()
+    )
+  `));
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS mes_cell_assignments (
+      id SERIAL PRIMARY KEY, unit_id INT NOT NULL,
+      cell_serial VARCHAR(100) NOT NULL, slot_no INT,
+      assigned_at TIMESTAMP DEFAULT NOW(),
+      assigned_by_qr VARCHAR(100), assigned_by_name VARCHAR(100)
+    )
+  `));
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS mes_balance_records (
+      id SERIAL PRIMARY KEY, unit_id INT NOT NULL,
+      employee_qr VARCHAR(100), employee_name VARCHAR(100),
+      before_values JSONB, after_values JSONB,
+      image_url VARCHAR(500), notes TEXT,
+      recorded_at TIMESTAMP DEFAULT NOW()
+    )
+  `));
+  console.log("[MES] Γ£à MES tables created/verified");
+}
+
+// =============================================================================
+// MATERIAL ISSUES TABLES (ENTRY #009, 2026-05-17)
+// Creates material_issues + material_issue_items for α╣Çα╕Üα╕┤α╕üα╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü module.
+// History: db/schema-history.md ENTRY #009
+// =============================================================================
+/* ΓöÇΓöÇ ENTRY #012: general_settings.lot_low_stock_threshold ADD COLUMN ΓöÇΓöÇ
+ * Adds a company-level default threshold for lot low-stock warnings in the
+ * material-issue form. Product-level lowStockThreshold takes priority; this
+ * serves as the company-wide fallback when product threshold is 0/unset.
+ * Pure DDL ΓÇö no data backfill needed. Default 10 applied to all rows.
+ */
+export async function runLotLowStockThresholdMigration(db: any) {
+  const FLAG = "ADD_LOT_LOW_STOCK_THRESHOLD_TO_GENERAL_SETTINGS_20260517";
+  try {
+    const flag = await db.execute(sql.raw(`SELECT config_value FROM system_config WHERE config_key = '${FLAG}' LIMIT 1`));
+    if ((flag.rows || []).length > 0) return;
+    await db.execute(sql.raw(`ALTER TABLE general_settings ADD COLUMN IF NOT EXISTS lot_low_stock_threshold INTEGER DEFAULT 10`));
+    await db.execute(sql.raw(`INSERT INTO system_config (config_key, config_value) VALUES ('${FLAG}', 'done_' || NOW()::TEXT) ON CONFLICT (config_key) DO NOTHING`));
+    console.log("[migration] Γ£à general_settings.lot_low_stock_threshold ready");
+  } catch (e: any) {
+    console.error("[migration] Γ¥î runLotLowStockThresholdMigration FAILED:", e.message);
+  }
+}
+
+export async function runMaterialIssueMigration(db: any) {
+  const FLAG = "CREATE_MATERIAL_ISSUE_TABLES_20260517";
+  try {
+    const flag = await db.execute(sql.raw(`SELECT config_value FROM system_config WHERE config_key = '${FLAG}' LIMIT 1`));
+    if ((flag.rows || []).length > 0) return;
+    // CREATE TABLE IF NOT EXISTS ΓÇö safe even if tables already exist on prod
+    await db.execute(sql.raw(`CREATE TABLE IF NOT EXISTS material_issues (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER NOT NULL REFERENCES companies(id),
+      issue_no TEXT NOT NULL,
+      mo_id INTEGER REFERENCES manufacturing_orders(id),
+      issued_by_user_id INTEGER REFERENCES users(id),
+      from_warehouse_id INTEGER,
+      issued_at TIMESTAMP DEFAULT NOW(),
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'draft'
+    )`));
+    // ADD COLUMN IF NOT EXISTS ΓÇö handles prod where table existed before from_warehouse_id was added
+    await db.execute(sql.raw(`ALTER TABLE material_issues ADD COLUMN IF NOT EXISTS from_warehouse_id INTEGER`));
+    await db.execute(sql.raw(`CREATE TABLE IF NOT EXISTS material_issue_items (
+      id SERIAL PRIMARY KEY,
+      material_issue_id INTEGER NOT NULL REFERENCES material_issues(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL,
+      product_name TEXT NOT NULL,
+      lot_id INTEGER REFERENCES product_lots(id),
+      lot_number TEXT,
+      quantity NUMERIC NOT NULL,
+      unit TEXT NOT NULL DEFAULT 'α╕èα╕┤α╣ëα╕Ö'
+    )`));
+    await db.execute(sql.raw(`INSERT INTO system_config (config_key, config_value) VALUES ('${FLAG}', 'done_' || NOW()::TEXT) ON CONFLICT (config_key) DO NOTHING`));
+    console.log("[migration] Γ£à material_issues + material_issue_items ready (created or patched)");
+  } catch (e: any) {
+    console.error("[migration] Γ¥î runMaterialIssueMigration FAILED:", e.message);
+  }
+}
+
+// =============================================================================
+// PRODUCTION FINISH TABLES (ENTRY #011, 2026-05-17)
+// production_receipts + production_receipt_items ΓÇö α╣âα╕Üα╕úα╕▒α╕Üα╕¬α╕┤α╕Öα╕äα╣ëα╕▓α╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢ WIPΓåÆFG
+// History: db/schema-history.md ENTRY #011
+// =============================================================================
+export async function runProductionFinishMigration(db: any) {
+  const FLAG = "CREATE_PRODUCTION_FINISH_TABLES_20260517";
+  try {
+    const flag = await db.execute(sql.raw(`SELECT config_value FROM system_config WHERE config_key = '${FLAG}' LIMIT 1`));
+    if ((flag.rows || []).length > 0) return;
+    await db.execute(sql.raw(`CREATE TABLE IF NOT EXISTS production_receipts (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER NOT NULL REFERENCES companies(id),
+      receipt_no TEXT NOT NULL,
+      mo_id INTEGER REFERENCES manufacturing_orders(id),
+      received_by_user_id INTEGER REFERENCES users(id),
+      to_warehouse_id INTEGER,
+      received_at TIMESTAMP DEFAULT NOW(),
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'draft'
+    )`));
+    await db.execute(sql.raw(`CREATE TABLE IF NOT EXISTS production_receipt_items (
+      id SERIAL PRIMARY KEY,
+      production_receipt_id INTEGER NOT NULL REFERENCES production_receipts(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL,
+      product_name TEXT NOT NULL,
+      lot_number TEXT,
+      mfg_date DATE,
+      exp_date DATE,
+      quantity NUMERIC NOT NULL,
+      unit TEXT NOT NULL DEFAULT 'α╕èα╕┤α╣ëα╕Ö',
+      unit_cost NUMERIC NOT NULL DEFAULT 0
+    )`));
+    await db.execute(sql.raw(`INSERT INTO system_config (config_key, config_value) VALUES ('${FLAG}', 'done_' || NOW()::TEXT) ON CONFLICT (config_key) DO NOTHING`));
+    console.log("[migration] Γ£à production_receipts + production_receipt_items created");
+  } catch (e: any) {
+    console.error("[migration] Γ¥î runProductionFinishMigration FAILED:", e.message);
+  }
+}
+
+// =============================================================================
+// NCR REPORTS TABLE (ENTRY #012, 2026-05-17)
+// ncr_reports ΓÇö Non-Conformance Report α╕Üα╕▒α╕Öα╕ùα╕╢α╕üα╕éα╕¡α╕çα╣Çα╕¬α╕╡α╕ó/Reject α╣âα╕Öα╕üα╕úα╕░α╕Üα╕ºα╕Öα╕üα╕▓α╕úα╕£α╕Ñα╕┤α╕ò
+// History: db/schema-history.md ENTRY #012
+// =============================================================================
+export async function runWarehouseColumnsForMfgMigration(db: any) {
+  const FLAG = "ADD_WAREHOUSE_COLS_TO_MFG_TABLES_20260517";
+  try {
+    const flag = await db.execute(sql.raw(`SELECT config_value FROM system_config WHERE config_key = '${FLAG}' LIMIT 1`));
+    if ((flag.rows || []).length > 0) return;
+    await db.execute(sql.raw(`ALTER TABLE material_issues ADD COLUMN IF NOT EXISTS from_warehouse_id INTEGER`));
+    await db.execute(sql.raw(`ALTER TABLE production_receipts ADD COLUMN IF NOT EXISTS to_warehouse_id INTEGER`));
+    await db.execute(sql.raw(`INSERT INTO system_config (config_key, config_value) VALUES ('${FLAG}', 'done_' || NOW()::TEXT) ON CONFLICT (config_key) DO NOTHING`));
+    console.log("[migration] Γ£à from_warehouse_id + to_warehouse_id added to mfg tables");
+  } catch (e: any) {
+    console.error("[migration] Γ¥î runWarehouseColumnsForMfgMigration FAILED:", e.message);
+  }
+}
+
+export async function runNcrMigration(db: any) {
+  const FLAG = "CREATE_NCR_REPORTS_TABLE_20260517";
+  try {
+    const flag = await db.execute(sql.raw(`SELECT config_value FROM system_config WHERE config_key = '${FLAG}' LIMIT 1`));
+    if ((flag.rows || []).length > 0) return;
+    await db.execute(sql.raw(`CREATE TABLE IF NOT EXISTS ncr_reports (
+      id SERIAL PRIMARY KEY,
+      company_id INTEGER NOT NULL REFERENCES companies(id),
+      ncr_no TEXT NOT NULL,
+      mo_id INTEGER REFERENCES manufacturing_orders(id),
+      product_id INTEGER REFERENCES products(id),
+      product_name TEXT NOT NULL,
+      defect_qty NUMERIC NOT NULL DEFAULT 0,
+      defect_type TEXT NOT NULL DEFAULT 'other',
+      description TEXT,
+      corrective_action TEXT,
+      status TEXT NOT NULL DEFAULT 'open',
+      created_by INTEGER REFERENCES users(id),
+      created_at TIMESTAMP DEFAULT NOW(),
+      closed_at TIMESTAMP
+    )`));
+    await db.execute(sql.raw(`INSERT INTO system_config (config_key, config_value) VALUES ('${FLAG}', 'done_' || NOW()::TEXT) ON CONFLICT (config_key) DO NOTHING`));
+    console.log("[migration] Γ£à ncr_reports created");
+  } catch (e: any) {
+    console.error("[migration] Γ¥î runNcrMigration FAILED:", e.message);
+  }
+}
+
+// =============================================================================
+// Data migration — column mapping profiles (ศูนย์ย้ายข้อมูล)
+// =============================================================================
+export const importMappingProfiles = pgTable("import_mapping_profiles", {
+  id: serial("id").primaryKey(),
+  companyId: integer("company_id"),
+  targetType: varchar("target_type", { length: 80 }).notNull(),
+  name: varchar("name", { length: 200 }).notNull(),
+  headerRow: integer("header_row").notNull().default(1),
+  sheetName: varchar("sheet_name", { length: 100 }),
+  columnMapping: jsonb("column_mapping").notNull().default({}),
+  transformRules: jsonb("transform_rules").notNull().default({}),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export async function runImportMappingProfilesMigration(db: any) {
+  await db.execute(sql.raw(`
+    CREATE TABLE IF NOT EXISTS import_mapping_profiles (
+      id SERIAL PRIMARY KEY,
+      company_id INT,
+      target_type VARCHAR(80) NOT NULL,
+      name VARCHAR(200) NOT NULL,
+      header_row INT NOT NULL DEFAULT 1,
+      sheet_name VARCHAR(100),
+      column_mapping JSONB NOT NULL DEFAULT '{}',
+      transform_rules JSONB NOT NULL DEFAULT '{}',
+      created_by INT,
+      created_at TIMESTAMP DEFAULT NOW(),
+      updated_at TIMESTAMP DEFAULT NOW()
+    )
+  `));
+}
+

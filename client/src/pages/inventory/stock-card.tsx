@@ -23,6 +23,8 @@ import { toLocalDateStr } from "@/lib/utils";
 
 const MOVEMENT_LABELS: Record<string, { label: string; color: string; bgColor: string }> = {
   receive: { label: "รับเข้า", color: "text-emerald-700", bgColor: "bg-emerald-50" },
+  goods_in: { label: "รับจากซื้อ (AP)", color: "text-emerald-700", bgColor: "bg-emerald-50" },
+  goods_receipt: { label: "รับเข้า (GR)", color: "text-emerald-700", bgColor: "bg-emerald-50" },
   sale_deduct: { label: "เบิกออก", color: "text-red-700", bgColor: "bg-red-50" },
   sale: { label: "ขาย", color: "text-red-700", bgColor: "bg-red-50" },
   adjust_in: { label: "ปรับเพิ่ม", color: "text-blue-700", bgColor: "bg-blue-50" },
@@ -91,6 +93,8 @@ export default function StockCardPage(props: { Wrapper?: React.ComponentType<{ c
   const [appliedStartDate, setAppliedStartDate] = useState("");
   const [appliedEndDate, setAppliedEndDate] = useState("");
   const [appliedMethod, setAppliedMethod] = useState<string>("");
+  const [warehouseId, setWarehouseId] = useState<string>("all");
+  const [appliedWarehouseId, setAppliedWarehouseId] = useState<string>("all");
 
   useEffect(() => {
     if (urlProductId && urlProductId !== selectedProductId) {
@@ -99,6 +103,16 @@ export default function StockCardPage(props: { Wrapper?: React.ComponentType<{ c
   }, [urlProductId]);
 
   const activeMethod = appliedMethod || companyCostingMethod;
+
+  const { data: warehouses = [] } = useQuery<{ id: number; name: string; code?: string }[]>({
+    queryKey: ["/api/warehouses", companyId],
+    queryFn: async () => {
+      const res = await fetch(`/api/warehouses?companyId=${companyId}`, { credentials: "include" });
+      if (!res.ok) throw new Error("Failed");
+      return res.json();
+    },
+    enabled: !!companyId,
+  });
 
   const { data: products = [] } = useQuery<Product[]>({
     queryKey: ["/api/products", companyId],
@@ -122,19 +136,22 @@ export default function StockCardPage(props: { Wrapper?: React.ComponentType<{ c
       return res.json();
     },
     enabled: !!companyId && !!productId,
+    refetchOnMount: "always",
   });
 
   const { data: costingData, isLoading: isCostingLoading } = useQuery<{ method: string; movements: any[]; balanceBF?: { qty: number; value: number; unitCost: number } }>({
-    queryKey: ["/api/inventory-reports/stock-card", companyId, productId, activeMethod, appliedStartDate, appliedEndDate],
+    queryKey: ["/api/inventory-reports/stock-card", companyId, productId, activeMethod, appliedStartDate, appliedEndDate, appliedWarehouseId],
     queryFn: async () => {
       let url = `/api/inventory-reports/stock-card?companyId=${companyId}&productId=${productId}&method=${activeMethod}`;
       if (appliedStartDate) url += `&startDate=${appliedStartDate}`;
       if (appliedEndDate) url += `&endDate=${appliedEndDate}`;
+      if (appliedWarehouseId && appliedWarehouseId !== "all") url += `&warehouseId=${appliedWarehouseId}`;
       const res = await fetch(url, { credentials: "include" });
       if (!res.ok) throw new Error("Failed");
       return res.json();
     },
     enabled: !!companyId && !!productId,
+    refetchOnMount: "always",
   });
 
   const selectedProduct = products.find(p => p.id === productId);
@@ -169,16 +186,23 @@ export default function StockCardPage(props: { Wrapper?: React.ComponentType<{ c
     setAppliedStartDate(startDate);
     setAppliedEndDate(endDate);
     setAppliedMethod(costingMethod || companyCostingMethod);
+    setAppliedWarehouseId(warehouseId);
   };
 
   const handleClearFilter = () => {
     setStartDate("");
     setEndDate("");
     setCostingMethod("");
+    setWarehouseId("all");
     setAppliedStartDate("");
     setAppliedEndDate("");
     setAppliedMethod("");
+    setAppliedWarehouseId("all");
   };
+
+  const selectedWarehouseLabel = appliedWarehouseId === "all"
+    ? "ทุกคลัง (รวมที่ไม่ระบุคลัง)"
+    : warehouses.find(w => String(w.id) === appliedWarehouseId)?.name || appliedWarehouseId;
 
   const handlePrint = () => window.print();
 
@@ -372,6 +396,24 @@ export default function StockCardPage(props: { Wrapper?: React.ComponentType<{ c
             <Card className="border shadow-sm print:hidden">
               <CardContent className="p-4">
                 <div className="flex flex-wrap items-end gap-3">
+                  {warehouses.length > 0 && (
+                    <div>
+                      <Label className="text-xs text-muted-foreground mb-1 block">คลังสินค้า</Label>
+                      <Select value={warehouseId} onValueChange={setWarehouseId}>
+                        <SelectTrigger className="h-9 text-sm w-52" data-testid="select-warehouse-filter">
+                          <SelectValue placeholder="ทุกคลัง" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="all">ทุกคลัง</SelectItem>
+                          {warehouses.map(w => (
+                            <SelectItem key={w.id} value={String(w.id)}>
+                              {w.code ? `[${w.code}] ` : ""}{w.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
                   <div>
                     <Label className="text-xs text-muted-foreground mb-1 block">วิธีต้นทุน</Label>
                     <Select value={costingMethod || companyCostingMethod} onValueChange={setCostingMethod}>
@@ -422,6 +464,11 @@ export default function StockCardPage(props: { Wrapper?: React.ComponentType<{ c
                       <Calculator className="h-3 w-3 mr-0.5" />
                       {methodInfo.labelShort}
                     </Badge>
+                    {warehouses.length > 0 && (
+                      <Badge variant="outline" className="text-[10px] ml-1 text-slate-600">
+                        {selectedWarehouseLabel}
+                      </Badge>
+                    )}
                   </div>
                   <Badge variant="outline" className="text-xs" data-testid="text-total-movements">
                     ทั้งหมด {movementsWithCost.length} รายการ

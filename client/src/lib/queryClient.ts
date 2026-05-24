@@ -60,6 +60,18 @@ async function throwIfResNotOk(res: Response) {
   }
 }
 
+/** Download a file from an API route (cookies + session token). */
+export async function downloadFile(url: string, filename: string): Promise<void> {
+  const res = await fetch(url, { headers: authHeaders(), credentials: "include" });
+  await throwIfResNotOk(res);
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
 export async function apiRequest(
   method: string,
   url: string,

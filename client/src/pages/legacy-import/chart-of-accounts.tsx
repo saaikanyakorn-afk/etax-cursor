@@ -64,7 +64,7 @@ export default function LegacyChartOfAccountsPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold" data-testid="text-page-title">ผังบัญชี (Chart of Accounts)</h1>
-            <p className="text-sm text-gray-500">ข้อมูลผังบัญชีจาก TRCloud — read-only</p>
+            <p className="text-sm text-gray-500">ข้อมูลผังบัญชีจากคลังข้อมูลเดิม — อ่านอย่างเดียว</p>
           </div>
         </div>
 

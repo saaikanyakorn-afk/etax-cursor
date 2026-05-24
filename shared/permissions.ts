@@ -264,6 +264,7 @@ export const NAV_KEY_MAP: Record<string, string> = {
   "/tax-tools/wht-import": "tax-tools",
   "/tax-tools/financial-statements": "tax-tools",
   "/tax-tools/gov-receipt": "tax-tools",
+  "/tax-tools/data-migration": "tax-tools",
 
   "/settings": "settings",
   "/settings/users": "settings",
@@ -353,7 +354,7 @@ export const SUB_MODULES: SubModule[] = [
   { key: "accounting/balance-sheet", label: "งบแสดงฐานะการเงิน", parentModule: "accounting", href: "/reports/balance-sheet" },
   { key: "accounting/mgmt", label: "การจัดการบัญชี", parentModule: "accounting", href: "/accounting-mgmt" },
 
-  { key: "sales/pipeline", label: "Sales Pipeline", parentModule: "sales", href: "/sales/pipeline" },
+  // sales/pipeline — ซ่อนจากเมนูชั่วคราว (route /sales/pipeline ยังเปิดได้ถ้ารู้ URL)
   { key: "sales/quote", label: "ใบเสนอราคา [QO]", parentModule: "sales", href: "/sales/quote" },
   { key: "sales/order", label: "ใบสั่งขาย [SO]", parentModule: "sales", href: "/sales/order" },
   { key: "sales/invoice", label: "ใบแจ้งหนี้ [IV]", parentModule: "sales", href: "/sales/invoice" },
@@ -505,6 +506,7 @@ export const SUB_MODULES: SubModule[] = [
   { key: "tax-tools/wht-import", label: "นำเข้า 50 ทวิ / ภงด.1ก", parentModule: "tax-tools", href: "/tax-tools/wht-import" },
   { key: "tax-tools/financial-statements", label: "สร้างงบการเงิน (นำเข้า Excel)", parentModule: "tax-tools", href: "/tax-tools/financial-statements" },
   { key: "tax-tools/gov-receipt", label: "ดึงใบเสร็จราชการ", parentModule: "tax-tools", href: "/tax-tools/gov-receipt" },
+  { key: "tax-tools/data-migration", label: "ศูนย์ย้ายข้อมูล / แปลง Excel", parentModule: "tax-tools", href: "/tax-tools/data-migration" },
 
   { key: "settings/users", label: "กำหนดสิทธิ์ผู้ใช้งาน", parentModule: "settings", href: "/settings/users" },
   { key: "settings/profile", label: "โปรไฟล์ / ลายเซ็น", parentModule: "settings", href: "/settings/profile" },

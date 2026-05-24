@@ -4,7 +4,16 @@ import { storage } from "../storage";
 import { eq, desc, asc, and, or, gte, lte, count , sql } from "drizzle-orm";
 import { accounts, companies, accountingFormulas, accountingFormulaLines, journalEntries, users, journalLines, pettyCashFunds, pettyCashTransactions, invoices, taxInvoices, receipts, expenses, expenseItems, withholdingTaxCerts, paymentMethods, assetDepreciations, payrollRecords } from "@shared/schema";
 import { requireAuth, requireAdmin, requireRole, requireModule, requireAnyModule, checkDocOwnership } from "../route-middleware";
-import { getNextJournalEntryNo, resolvePaymentMethodAccountCode, logActivity, checkClosedPeriod } from "../route-helpers";
+import { getNextJournalEntryNo, resolvePaymentMethodAccountCode, logActivity, checkClosedPeriod, findActiveCompanyFormula } from "../route-helpers";
+import {
+  normalizeCompanyBusinessType,
+  getPrimaryFormulaBusinessType,
+  getDefaultFormulasForCompany,
+  getFormulaBusinessTypesForCompany,
+  countExpectedFormulasForCompany,
+  formulaTemplateKey,
+  getFormulaLookupBusinessTypes,
+} from "@shared/accounting-formula-scope";
 import { parsePagination, paginatedResponse } from "./pagination";
 import multer from "multer";
 import * as XLSX from "xlsx";
@@ -234,8 +243,7 @@ app.get("/api/accounts/check-formula-codes", requireAuth, async (req, res) => {
         }
       }
     } else {
-      const fbType = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
-      const relevantDefaults = DEFAULT_FORMULAS.filter(f => f.businessType === fbType);
+      const relevantDefaults = getDefaultFormulasForCompany(businessType);
       for (const formula of relevantDefaults) {
         for (const line of formula.lines) {
           allUsedCodes.push({
@@ -313,8 +321,7 @@ app.post("/api/accounts/apply-formula-mappings", requireAuth, requireModule("acc
           }
         }
       } else {
-        const fbType2 = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
-        const relevantDefaults = DEFAULT_FORMULAS.filter(f => f.businessType === fbType2);
+        const relevantDefaults = getDefaultFormulasForCompany(businessType);
         for (const defaultFormula of relevantDefaults) {
           const [newFormula] = await tx.insert(accountingFormulas).values({
             companyId,
@@ -608,16 +615,15 @@ app.get("/api/accounting-formulas", requireAuth, requireModule("accounting"), as
   res.json(formulasWithLines);
 });
 
-app.get("/api/accounting-formulas/available", requireAuth, async (req, res) => {
+app.get("/api/accounting-formulas/available", requireAuth, requireModule("accounting"), async (req, res) => {
   try {
     const companyId = req.query.companyId ? Number(req.query.companyId) : undefined;
     const documentType = req.query.documentType as string | undefined;
     if (!companyId) return res.status(400).json({ message: "companyId required" });
 
     const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
-    const rawBizType = company?.businessType || "mixed";
-    const businessType = ["trading", "service", "ecommerce", "restaurant", "mixed", "accounting", "accounting_firm"].includes(rawBizType) ? rawBizType : "mixed";
-    const formulaBusinessType = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
+    const businessType = normalizeCompanyBusinessType(company?.businessType);
+    const relevantBizTypes = getFormulaBusinessTypesForCompany(businessType);
 
     let companyFormulas = await storage.getAccountingFormulas(companyId, undefined, documentType);
     const result: any[] = [];
@@ -628,29 +634,28 @@ app.get("/api/accounting-formulas/available", requireAuth, async (req, res) => {
     }
 
     if (documentType) {
-      const existingBizTypes = new Set(companyFormulas.map((f: any) => f.businessType));
-      const RESTAURANT_BIZ_TYPES = new Set(["restaurant", "grab", "grab_service_fee", "lineman", "foodpanda", "line_shopping", "shopeefood_fee", "grab_platform_fee", "lineman_platform_fee", "foodpanda_platform_fee", "line_shopping_platform_fee", "grab_commission", "lineman_commission", "foodpanda_commission", "line_shopping_commission", "restaurant_grab", "restaurant_grab_gp", "restaurant_lineman", "restaurant_lineman_gp", "restaurant_foodpanda", "restaurant_foodpanda_gp", "restaurant_robinhood", "restaurant_robinhood_gp", "restaurant_shopeefood", "restaurant_shopeefood_gp", "restaurant_dinein", "restaurant_takeaway"]);
-      const ECOMMERCE_BIZ_TYPES = new Set(["ecommerce", "shopee_platform_fee", "shopee_shipping", "shopee_commission", "lazada_platform_fee", "lazada_shipping", "lazada_commission", "lazada", "tiktok_platform_fee", "tiktok_shipping", "tiktok_commission", "tiktok", "spx_admin_fee", "platform_fee", "ecommerce_commission"]);
-      const allPossibleBizTypes = ["trading", "service", "ecommerce", "restaurant", "lazada", "tiktok", "grab", "grab_service_fee", "lineman", "foodpanda", "line_shopping", "shopeefood_fee", "spx_admin_fee", "ecommerce_commission", "shopee_commission", "lazada_commission", "grab_commission", "lineman_commission", "foodpanda_commission", "line_shopping_commission", "platform_fee", "shopee_platform_fee", "shopee_shipping", "lazada_platform_fee", "lazada_shipping", "tiktok_platform_fee", "tiktok_shipping", "grab_platform_fee", "lineman_platform_fee", "foodpanda_platform_fee", "line_shopping_platform_fee", "restaurant_grab", "restaurant_grab_gp", "restaurant_lineman", "restaurant_lineman_gp", "restaurant_foodpanda", "restaurant_foodpanda_gp", "restaurant_robinhood", "restaurant_robinhood_gp", "restaurant_shopeefood", "restaurant_shopeefood_gp", "restaurant_dinein", "restaurant_takeaway", "mixed"];
-      const filteredBizTypes = allPossibleBizTypes.filter(bt => {
-        if (formulaBusinessType === "ecommerce" && RESTAURANT_BIZ_TYPES.has(bt)) return false;
-        if (formulaBusinessType === "restaurant" && ECOMMERCE_BIZ_TYPES.has(bt)) return false;
-        return true;
-      });
-      const allBizTypes = [formulaBusinessType, ...filteredBizTypes.filter(bt => bt !== formulaBusinessType)];
-      for (const bt of allBizTypes) {
-        if (existingBizTypes.has(bt)) continue;
-        const defaults = DEFAULT_FORMULAS.filter(f => f.documentType === documentType && f.businessType === bt);
-        for (const d of defaults) {
-          result.push({
-            id: null, companyId,
-            documentType: d.documentType, businessType: d.businessType,
-            name: d.name, nameTh: d.nameTh,
-            description: d.description || "",
-            noJournalEntry: d.noJournalEntry || false,
-            active: true, lines: d.lines, source: "default",
-          });
-        }
+      const existingKeys = new Set(
+        companyFormulas.map((f: any) => formulaTemplateKey(f.documentType, f.businessType)),
+      );
+      for (const d of DEFAULT_FORMULAS) {
+        if (d.documentType !== documentType) continue;
+        if (!relevantBizTypes.has(d.businessType)) continue;
+        const key = formulaTemplateKey(d.documentType, d.businessType);
+        if (existingKeys.has(key)) continue;
+        existingKeys.add(key);
+        result.push({
+          id: null,
+          companyId,
+          documentType: d.documentType,
+          businessType: d.businessType,
+          name: d.name,
+          nameTh: d.nameTh,
+          description: d.description || "",
+          noJournalEntry: d.noJournalEntry || false,
+          active: true,
+          lines: d.lines,
+          source: "default",
+        });
       }
     }
 
@@ -702,8 +707,11 @@ app.get("/api/accounting-formulas/validate", requireAuth, requireModule("account
       }
     }
 
+    const [companyRow] = await db.select({ businessType: companies.businessType }).from(companies).where(eq(companies.id, companyId));
+    const companyBiz = normalizeCompanyBusinessType(companyRow?.businessType);
+
     const defaultResults: any[] = [];
-    for (const def of DEFAULT_FORMULAS) {
+    for (const def of getDefaultFormulasForCompany(companyBiz)) {
       const lines = def.lines || [];
       if (def.noJournalEntry) continue;
       const issues: any[] = [];
@@ -723,7 +731,7 @@ app.get("/api/accounting-formulas/validate", requireAuth, requireModule("account
     }
 
     const totalSaved = savedFormulas.length;
-    const totalDefault = (DEFAULT_FORMULAS as any[]).filter((f: any) => !f.noJournalEntry).length;
+    const totalDefault = getDefaultFormulasForCompany(companyBiz).filter((f) => !f.noJournalEntry).length;
     res.json({
       savedFormulas: { total: totalSaved, withIssues: results.length, details: results },
       defaultFormulas: { total: totalDefault, withIssues: defaultResults.length, details: defaultResults },
@@ -741,12 +749,17 @@ app.post("/api/accounting-formulas/fix-names", requireAuth, requireRole("admin",
     if (!companyId) return res.status(400).json({ message: "กรุณาระบุ companyId" });
     { const ac = await checkDocOwnership(companyId, req.user); if (!ac.allowed) return res.status(403).json({ message: ac.message }); }
 
+    const [companyRow] = await db.select({ businessType: companies.businessType }).from(companies).where(eq(companies.id, companyId));
+    if (!companyRow) return res.status(404).json({ message: "ไม่พบบริษัท" });
+
     const companyAccounts = await db.select({ code: accounts.code, nameTh: accounts.nameTh, name: accounts.name })
       .from(accounts).where(eq(accounts.companyId, companyId));
     const accountMap = new Map(companyAccounts.map(a => [a.code, a.nameTh || a.name || ""]));
 
+    const seedResult = await storage.seedDefaultFormulas(companyId, companyRow.businessType || "mixed");
+
     let fixedSavedLines = 0;
-    let fixedDefaultFormulas = 0;
+    let fixedDefaultFormulas = seedResult.created;
 
     const savedFormulas = await db.select().from(accountingFormulas).where(eq(accountingFormulas.companyId, companyId));
     if (savedFormulas.length > 0) {
@@ -765,52 +778,11 @@ app.post("/api/accounting-formulas/fix-names", requireAuth, requireRole("admin",
       }
     }
 
-    const existingKeys = new Set(savedFormulas.map(f => `${f.documentType}|${f.businessType}`));
-    for (const def of DEFAULT_FORMULAS) {
-      if (def.noJournalEntry) continue;
-      const key = `${def.documentType}|${def.businessType}`;
-      if (existingKeys.has(key)) continue;
-
-      const lines = def.lines || [];
-      const hasMismatch = lines.some((line: any) => {
-        const realName = accountMap.get(line.accountCode);
-        return realName && line.accountName && realName !== line.accountName &&
-               !realName.includes(line.accountName) && !line.accountName.includes(realName);
-      });
-      if (!hasMismatch) continue;
-
-      const [newFormula] = await db.insert(accountingFormulas).values({
-        companyId,
-        documentType: def.documentType,
-        businessType: def.businessType,
-        name: def.name,
-        nameTh: def.nameTh,
-        nameZh: (def as any).nameZh || null,
-        description: (def as any).description || null,
-        noJournalEntry: def.noJournalEntry || false,
-        active: true,
-      }).returning();
-
-      for (const line of lines) {
-        const realName = accountMap.get(line.accountCode);
-        const correctedName = (realName && line.accountName &&
-          !realName.includes(line.accountName) && !line.accountName.includes(realName))
-          ? realName : line.accountName;
-        await db.insert(accountingFormulaLines).values({
-          formulaId: newFormula.id,
-          accountCode: line.accountCode,
-          accountName: correctedName,
-          direction: line.direction,
-          sortOrder: line.sortOrder,
-        });
-      }
-      fixedDefaultFormulas++;
-    }
-
     res.json({
-      message: "แก้ไขชื่อบัญชีสำเร็จ",
+      message: "ซิงค์สูตรและชื่อบัญชีสำเร็จ",
       fixedSavedLines,
-      fixedDefaultFormulas,
+      seededFormulas: fixedDefaultFormulas,
+      skippedFormulas: seedResult.skipped,
     });
   } catch (err: any) {
     console.error("[formula-fix-names]", err);
@@ -860,14 +832,54 @@ app.delete("/api/accounting-formulas/:id", requireAuth, requireRole("admin", "su
   res.json({ message: "ลบสูตรบัญชีสำเร็จ" });
 });
 
+app.get("/api/accounting-formulas/status", requireAuth, requireModule("accounting"), async (req, res) => {
+  try {
+    const companyId = Number(req.query.companyId);
+    if (!companyId) return res.status(400).json({ message: "กรุณาระบุ companyId" });
+    { const ac = await checkDocOwnership(companyId, req.user); if (!ac.allowed) return res.status(403).json({ message: ac.message }); }
+
+    const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+    if (!company) return res.status(404).json({ message: "ไม่พบบริษัท" });
+
+    const biz = normalizeCompanyBusinessType(company.businessType);
+    const expected = countExpectedFormulasForCompany(biz);
+    const savedRows = await db.select({ id: accountingFormulas.id })
+      .from(accountingFormulas)
+      .where(and(eq(accountingFormulas.companyId, companyId), eq(accountingFormulas.active, true)));
+    const accountRows = await db.select({ id: accounts.id })
+      .from(accounts)
+      .where(eq(accounts.companyId, companyId))
+      .limit(1);
+
+    res.json({
+      businessType: biz,
+      primaryFormulaBusinessType: getPrimaryFormulaBusinessType(biz),
+      savedCount: savedRows.length,
+      expectedCount: expected,
+      hasChart: accountRows.length > 0,
+      ready: savedRows.length > 0 && accountRows.length > 0,
+    });
+  } catch (err: any) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 app.post("/api/accounting-formulas/seed", requireAuth, requireRole("admin", "super_admin", "manager"), async (req, res) => {
   try {
-    const { companyId, businessType } = req.body;
-    if (!companyId || !businessType) {
-      return res.status(400).json({ message: "กรุณาระบุ companyId และ businessType" });
-    }
-    await storage.seedDefaultFormulas(companyId, businessType);
-    res.json({ message: "สร้างสูตรบัญชีเริ่มต้นสำเร็จ" });
+    const companyId = Number(req.body.companyId);
+    if (!companyId) return res.status(400).json({ message: "กรุณาระบุ companyId" });
+    { const ac = await checkDocOwnership(companyId, req.user); if (!ac.allowed) return res.status(403).json({ message: ac.message }); }
+
+    const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+    if (!company) return res.status(404).json({ message: "ไม่พบบริษัท" });
+
+    const businessType = req.body.businessType || company.businessType || "mixed";
+    const result = await storage.seedDefaultFormulas(companyId, businessType);
+    res.json({
+      message: `สร้างสูตรมาตรฐาน ${result.created} ชุด (ข้าม ${result.skipped} ชุดที่มีแล้ว)`,
+      ...result,
+      businessType: normalizeCompanyBusinessType(businessType),
+    });
   } catch (err: any) {
     res.status(400).json({ message: err.message });
   }
@@ -925,17 +937,15 @@ app.post("/api/journal-entries/from-document", requireAuth, requireModule("accou
     if (!company) return res.status(404).json({ message: "ไม่พบข้อมูลบริษัท" });
 
     const businessType = company.businessType || "mixed";
-    const formulaBusinessType = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
     let formulaLines: any[] = [];
     if (documentType !== "expense") {
-      const formulas = await storage.getAccountingFormulas(companyId, formulaBusinessType, documentType);
-      let formula = formulas.find(f => f.active && !f.noJournalEntry);
+      let formula = await findActiveCompanyFormula(Number(companyId), documentType, businessType);
       if (!formula) {
-        const globalFormulas = await storage.getAccountingFormulas(undefined, formulaBusinessType, documentType);
-        formula = globalFormulas.find(f => f.active && !f.noJournalEntry);
+        const globalFormulas = await storage.getAccountingFormulas(undefined, getPrimaryFormulaBusinessType(businessType), documentType);
+        formula = globalFormulas.find(f => f.active && !f.noJournalEntry) || null;
       }
       if (!formula) {
-        return res.status(400).json({ message: "ไม่พบสูตรบัญชีสำหรับเอกสารนี้ กรุณาตั้งค่าสูตรบัญชีก่อน" });
+        return res.status(400).json({ message: "ไม่พบสูตรบัญชีสำหรับเอกสารนี้ — กรุณาตั้งผังบัญชีแล้วกด「สร้างสูตรมาตรฐาน」ที่หน้าสูตรบัญชี" });
       }
       if (formula.noJournalEntry) {
         return res.status(400).json({ message: "สูตรบัญชีนี้ตั้งค่าให้ไม่บันทึกรายการบัญชี" });
@@ -1165,15 +1175,13 @@ app.get("/api/journal-entries/preview-from-document", requireAuth, requireModule
     if (!company) return res.status(404).json({ message: "ไม่พบข้อมูลบริษัท" });
 
     const businessType = company.businessType || "mixed";
-    const formulaBusinessType = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
-    const formulas = await storage.getAccountingFormulas(Number(companyId), formulaBusinessType, String(documentType));
-    let formula = formulas.find(f => f.active && !f.noJournalEntry);
+    let formula = await findActiveCompanyFormula(Number(companyId), String(documentType), businessType);
     if (!formula) {
-      const globalFormulas = await storage.getAccountingFormulas(undefined, formulaBusinessType, String(documentType));
-      formula = globalFormulas.find(f => f.active && !f.noJournalEntry);
+      const globalFormulas = await storage.getAccountingFormulas(undefined, getPrimaryFormulaBusinessType(businessType), String(documentType));
+      formula = globalFormulas.find(f => f.active && !f.noJournalEntry) || null;
     }
     if (!formula) {
-      return res.json({ available: false, message: "ไม่พบสูตรบัญชีสำหรับเอกสารนี้" });
+      return res.json({ available: false, message: "ไม่พบสูตรบัญชีสำหรับเอกสารนี้ — กรุณาสร้างสูตรมาตรฐานก่อน" });
     }
 
     const formulaLines = await storage.getFormulaLines(formula.id);
@@ -1271,15 +1279,7 @@ app.post("/api/journal-preview", requireAuth, async (req, res) => {
     const isStandaloneReceipt = documentType === "receipt" && !linkedInvoiceId;
     const isStandalonePayment = documentType === "payment" && !linkedInvoiceId;
     const isServiceType = businessType === "service" || businessType === "accounting" || businessType === "accounting_firm" || businessType === "mixed";
-    const formulaBusinessType = (businessType === "accounting" || businessType === "accounting_firm") ? "service" : businessType;
-
-    let dbFormulas = await db.select().from(accountingFormulas)
-      .where(and(
-        eq(accountingFormulas.companyId, Number(companyId)),
-        eq(accountingFormulas.documentType, documentType),
-        eq(accountingFormulas.businessType, formulaBusinessType),
-        eq(accountingFormulas.active, true),
-      ));
+    const resolvedFormula = await findActiveCompanyFormula(Number(companyId), documentType, businessType);
 
     const companyAccounts = await db.select().from(accounts).where(eq(accounts.companyId, Number(companyId)));
     const accountMap = new Map(companyAccounts.map(a => [a.code, a]));
@@ -1323,26 +1323,29 @@ app.post("/api/journal-preview", requireAuth, async (req, res) => {
           { accountCode: rf("2341000"), accountName: "ภาษีขาย", direction: "credit", sortOrder: 3 },
         ];
       }
-    } else if (dbFormulas.length > 0) {
-      const formula = dbFormulas[0];
-      formulaName = formula.nameTh || formula.name;
-      noJournalEntry = formula.noJournalEntry === true;
+    } else if (resolvedFormula) {
+      formulaName = resolvedFormula.nameTh || resolvedFormula.name;
+      noJournalEntry = resolvedFormula.noJournalEntry === true;
       if (!noJournalEntry) {
         const lines = await db.select().from(accountingFormulaLines)
-          .where(eq(accountingFormulaLines.formulaId, formula.id))
+          .where(eq(accountingFormulaLines.formulaId, resolvedFormula.id))
           .orderBy(accountingFormulaLines.sortOrder);
         formulaLines = lines;
       }
     } else {
+      const lookupTypes = getFormulaLookupBusinessTypes(businessType);
       const defaultFormula = DEFAULT_FORMULAS.find(
-        f => f.documentType === documentType && f.businessType === formulaBusinessType
+        (f) => f.documentType === documentType && lookupTypes.includes(f.businessType),
       );
       if (defaultFormula) {
-        formulaName = defaultFormula.nameTh || defaultFormula.name;
+        formulaName = `${defaultFormula.nameTh || defaultFormula.name} (ยังไม่บันทึกลงบริษัท)`;
         noJournalEntry = defaultFormula.noJournalEntry === true;
         formulaLines = defaultFormula.lines;
       } else {
-        return res.json({ available: false, message: `ไม่พบสูตรบัญชีสำหรับ ${documentType} (${formulaBusinessType})` });
+        return res.json({
+          available: false,
+          message: `ไม่พบสูตรบัญชีสำหรับ ${documentType} — กรุณากด「สร้างสูตรมาตรฐาน」`,
+        });
       }
     }
 

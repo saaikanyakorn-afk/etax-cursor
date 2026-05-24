@@ -28,6 +28,9 @@ import { useDbdLookup } from "@/hooks/use-dbd-lookup";
 import { useArchiveLink } from "../../hooks/use-archive-link";
 import { toLocalDateStr } from "@/lib/utils";
 import { usePrefixOptions } from "@/hooks/use-prefix-options";
+import { parseItemWarehouseId, warehouseSelectValue } from "@/lib/warehouse-utils";
+import { DocProductLinePicker } from "@/components/doc-product-line-picker";
+import { DocLineItemsColgroup, DocLineItemActions } from "@/components/doc-line-items-layout";
 
 import { useDateSettings } from "@/hooks/use-date-settings";
 interface InvoiceItemForm {
@@ -136,10 +139,6 @@ export default function InvoiceForm() {
   const [customerCodeSearch, setCustomerCodeSearch] = useState<string | null>(null);
   const [showCustomerCodeDropdown, setShowCustomerCodeDropdown] = useState(false);
   const [items, setItems] = useState<InvoiceItemForm[]>([emptyItem()]);
-  const [productSearches, setProductSearches] = useState<Record<number, string>>({});
-  const [showProductDropdown, setShowProductDropdown] = useState<Record<number, boolean>>({});
-  const [productNameSearches, setProductNameSearches] = useState<Record<number, string>>({});
-  const [showProductNameDropdown, setShowProductNameDropdown] = useState<Record<number, boolean>>({});
   const [editingPriceIdx, setEditingPriceIdx] = useState<number | null>(null);
   const [discountMode, setDiscountMode] = useState<"amount" | "percent">("amount");
   const [loaded, setLoaded] = useState(false);
@@ -461,7 +460,7 @@ export default function InvoiceForm() {
                 discount: it.discountType === "percent" ? `${cleanDecimal(it.discount, "0")}%` : cleanDecimal(it.discount, "0"),
                 total: cleanDecimal(it.total, "0"),
                 vatType: it.vatType || "vat7",
-                warehouseId: it.warehouseId || undefined,
+                warehouseId: parseItemWarehouseId(it),
               })));
             }
             setSavedId(editingId);
@@ -597,10 +596,6 @@ export default function InvoiceForm() {
   function removeItem(idx: number) {
     if (items.length === 1) return;
     setItems(items.filter((_, i) => i !== idx));
-    setProductSearches({});
-    setShowProductDropdown({});
-    setProductNameSearches({});
-    setShowProductNameDropdown({});
   }
 
   function calcTotals() {
@@ -684,10 +679,6 @@ export default function InvoiceForm() {
     setItems([{ ...emptyItem(), vatType: defaultVatType }]);
     setPriceMode("excluded");
     setCustomerSearch("");
-    setProductSearches({});
-    setShowProductDropdown({});
-    setProductNameSearches({});
-    setShowProductNameDropdown({});
   }
 
   async function handleSaveNewContact(): Promise<{ id: number; code: string } | null> {
@@ -1070,157 +1061,61 @@ export default function InvoiceForm() {
             </div>
 
             <div className="border rounded overflow-visible doc-items-table">
-              <table className="w-full text-sm" style={{tableLayout:"fixed"}}>
-                <colgroup>
-                  <col style={{width:"3%"}} />
-                  <col style={{width:"12%"}} />
-                  <col style={{width:"auto"}} />
-                  <col style={{width:"7%"}} />
-                  <col style={{width:"12%"}} />
-                  <col style={{width:"10%"}} />
-                  <col style={{width:"5%"}} />
-                  <col style={{width:"11%"}} />
-                  <col style={{width:"6%"}} />
-                </colgroup>
+              <table className="w-full text-sm">
+                <DocLineItemsColgroup showWarehouse={warehouses.length > 1} />
                 <thead>
                   <tr className="bg-[var(--theme-primary)]">
                     <th className="text-center font-medium text-white text-xs py-2 px-1">#</th>
                     <th className="font-medium text-white text-xs py-2 px-1">รหัส</th>
                     <th className="font-medium text-white text-xs py-2 px-1">สินค้า</th>
                     <th className="text-center font-medium text-white text-xs py-2 px-1">จำนวน</th>
-                    <th className="text-center py-1 px-1">
+                    <th className="text-center py-1 px-1 doc-col-price">
                       <Select value={priceMode} onValueChange={(v: "excluded" | "included") => setPriceMode(v)}>
-                        <SelectTrigger data-testid="select-price-mode" className="h-7 text-xs border-white/60 bg-white/20 text-white font-medium hover:bg-white/35 [&>svg]:text-white">
+                        <SelectTrigger data-testid="select-price-mode" className="h-7 w-full min-w-0 text-xs border-white/60 bg-white/20 text-white font-medium hover:bg-white/35 [&>svg]:text-white">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="excluded">ราคา ไม่ รวมภาษี</SelectItem>
-                          <SelectItem value="included">ราคารวมภาษี</SelectItem>
+                          <SelectItem value="excluded">ไม่รวมภาษี</SelectItem>
+                          <SelectItem value="included">รวมภาษี</SelectItem>
                         </SelectContent>
                       </Select>
                     </th>
                     <th className="text-center font-medium text-white text-xs py-2 px-1">ส่วนลด</th>
                     <th className="text-center font-medium text-white text-xs py-2 px-1">VAT</th>
                     {warehouses.length > 1 && <th className="text-center font-medium text-white text-xs py-2 px-1">คลัง</th>}
-                    <th className="text-right font-medium text-white text-xs py-2 px-1">มูลค่าก่อนภาษี</th>
-                    <th className="py-2 px-0"></th>
+                    <th className="doc-col-total text-right font-medium text-white text-xs py-2 px-1">มูลค่าก่อนภาษี</th>
+                    <th className="doc-col-actions py-2 px-0" aria-label="จัดการแถว" />
                   </tr>
                 </thead>
                 <tbody>
                   {items.map((item, idx) => (
                     <tr key={idx} className="align-top hover:bg-sky-50/30 border-b border-slate-300">
                       <td className="text-center text-xs text-slate-500 pt-3 px-1">{idx + 1}</td>
-                      <td className="px-1 pt-1.5">
-                        <div className="relative">
-                          <div className="flex items-center gap-1">
-                            <Package className="h-3.5 w-3.5 text-sky-500 flex-shrink-0" />
-                            <Input
-                              data-testid={`input-product-code-${idx}`}
-                              className="h-7 text-xs border-dashed w-full min-w-0 px-1.5"
-                              placeholder="เลือกหรือพิมพ์รหัส..."
-                              value={productSearches[idx] !== undefined ? productSearches[idx] : (item.productCode || "")}
-                              onChange={e => {
-                                const val = e.target.value;
-                                setProductSearches(prev => ({ ...prev, [idx]: val }));
-                                setShowProductDropdown(prev => ({ ...prev, [idx]: true }));
-                                if (!val) {
-                                  const newItems = [...items];
-                                  newItems[idx] = { ...newItems[idx], productId: undefined, productCode: "", productName: "", unitPrice: "0", unit: "ชิ้น", vatType: defaultVatType, total: "0" };
-                                  setItems(newItems);
-                                }
-                              }}
-                              onFocus={() => setShowProductDropdown(prev => ({ ...prev, [idx]: true }))}
-                              onBlur={() => setTimeout(() => setShowProductDropdown(prev => ({ ...prev, [idx]: false })), 200)}
-                            />
-                          </div>
-                          {showProductDropdown[idx] && (() => {
-                            const searchVal = (productSearches[idx] || "").toLowerCase();
-                            const filtered = products.filter(p =>
-                              p.active !== false && (
-                              (p.code || "").toLowerCase().includes(searchVal) ||
-                              p.name.toLowerCase().includes(searchVal) ||
-                              ((p as any).nameEn || "").toLowerCase().includes(searchVal) ||
-                              ((p as any).nameZh || "").toLowerCase().includes(searchVal))
-                            );
-                            if (filtered.length === 0) return null;
-                            return (
-                              <div className="absolute z-50 top-full left-0 mt-1 bg-white border rounded-md shadow-lg max-h-48 overflow-y-auto" style={{minWidth:"280px"}}>
-                                {filtered.map(p => (
-                                  <button
-                                    key={p.id}
-                                    data-testid={`product-option-${idx}-${p.id}`}
-                                    className="w-full text-left px-3 py-2 text-xs hover:bg-sky-50 border-b last:border-b-0"
-                                    onMouseDown={e => {
-                                      e.preventDefault();
-                                      handleProductSelect(idx, String(p.id));
-                                      setProductSearches(prev => ({ ...prev, [idx]: undefined as any }));
-                                      setShowProductDropdown(prev => ({ ...prev, [idx]: false }));
-                                    }}
-                                  >
-                                    <div className="font-medium">{p.code ? `[${p.code}] ` : ""}{p.name}</div>
-                                    {((p as any).nameEn || (p as any).nameZh) && (
-                                      <span className="text-slate-400 text-[10px]">{(p as any).nameEn}{(p as any).nameEn && (p as any).nameZh ? " / " : ""}{(p as any).nameZh}</span>
-                                    )}
-                                    {p.price && <span className="text-slate-400 text-[10px] ml-1">฿{fmt(p.price)}</span>}
-                                  </button>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                        </div>
-                      </td>
-                      <td className="px-1 pt-1.5">
-                        <div className="relative">
-                          <textarea
-                            className="w-full min-w-0 text-xs border border-dashed rounded px-2 py-1.5 resize-y min-h-[32px] focus:outline-none focus:ring-1 focus:ring-sky-400 bg-transparent"
-                            rows={2}
-                            placeholder="พิมพ์ชื่อสินค้า/บริการ"
-                            value={productNameSearches[idx] !== undefined ? productNameSearches[idx] : (item.productName || "")}
-                            onChange={e => {
-                              const val = e.target.value;
-                              setProductNameSearches(prev => ({ ...prev, [idx]: val }));
-                              setShowProductNameDropdown(prev => ({ ...prev, [idx]: true }));
-                              updateItem(idx, "productName", val);
-                            }}
-                            onFocus={() => setShowProductNameDropdown(prev => ({ ...prev, [idx]: true }))}
-                            onBlur={() => setTimeout(() => setShowProductNameDropdown(prev => ({ ...prev, [idx]: false })), 200)}
-                          />
-                          {showProductNameDropdown[idx] && (() => {
-                            const nameVal = (productNameSearches[idx] !== undefined ? productNameSearches[idx] : (item.productName || "")).toLowerCase();
-                            if (!nameVal || nameVal.length < 1) return null;
-                            const filtered = products.filter(p =>
-                              p.name.toLowerCase().includes(nameVal) ||
-                              ((p as any).nameEn || "").toLowerCase().includes(nameVal) ||
-                              ((p as any).nameZh || "").toLowerCase().includes(nameVal) ||
-                              (p.code || "").toLowerCase().includes(nameVal)
-                            );
-                            if (filtered.length === 0) return null;
-                            return (
-                              <div className="absolute z-50 top-full left-0 mt-1 bg-white border rounded-md shadow-lg max-h-48 overflow-y-auto" style={{minWidth:"280px"}}>
-                                {filtered.map(p => (
-                                  <button
-                                    key={p.id}
-                                    data-testid={`product-name-option-${idx}-${p.id}`}
-                                    className="w-full text-left px-3 py-2 text-xs hover:bg-sky-50 border-b last:border-b-0"
-                                    onMouseDown={e => {
-                                      e.preventDefault();
-                                      handleProductSelect(idx, String(p.id));
-                                      setProductNameSearches(prev => ({ ...prev, [idx]: undefined as any }));
-                                      setShowProductNameDropdown(prev => ({ ...prev, [idx]: false }));
-                                    }}
-                                  >
-                                    <div className="font-medium">{p.code ? `[${p.code}] ` : ""}{p.name}</div>
-                                    {((p as any).nameEn || (p as any).nameZh) && (
-                                      <span className="text-slate-400 text-[10px]">{(p as any).nameEn}{(p as any).nameEn && (p as any).nameZh ? " / " : ""}{(p as any).nameZh}</span>
-                                    )}
-                                    {p.price && <span className="text-slate-400 text-[10px] ml-1">฿{fmt(p.price)}</span>}
-                                  </button>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                        </div>
-                      </td>
+                      <DocProductLinePicker
+                        idx={idx}
+                        products={products}
+                        productCode={item.productCode || ""}
+                        productName={item.productName || ""}
+                        formatPrice={fmt}
+                        onProductCodeChange={(val) => updateItem(idx, "productCode", val)}
+                        onProductNameChange={(val) => updateItem(idx, "productName", val)}
+                        onSelectProduct={(id) => handleProductSelect(idx, String(id))}
+                        onDuplicate={() => duplicateItem(idx)}
+                        onClearProduct={() => {
+                          const newItems = [...items];
+                          newItems[idx] = {
+                            ...newItems[idx],
+                            productId: undefined,
+                            productCode: "",
+                            productName: "",
+                            unitPrice: "0",
+                            unit: "ชิ้น",
+                            vatType: defaultVatType,
+                            total: "0",
+                          };
+                          setItems(newItems);
+                        }}
+                      />
                       <td className="px-1 pt-1.5">
                         <Input data-testid={`input-qty-${idx}`} inputMode="decimal" className="h-9 text-sm text-center border-dashed w-full min-w-0 px-1" value={item.qty} onChange={e => { const v = e.target.value; if (/^\d*\.?\d*$/.test(v)) updateItem(idx, "qty", v); }} />
                       </td>
@@ -1246,7 +1141,7 @@ export default function InvoiceForm() {
                         <td className="px-1 pt-1.5">
                           <select
                             data-testid={`select-warehouse-${idx}`}
-                            value={item.warehouseId || ""}
+                            value={warehouseSelectValue(item.warehouseId)}
                             onChange={e => { const newItems = [...items]; newItems[idx] = { ...newItems[idx], warehouseId: e.target.value ? Number(e.target.value) : undefined }; setItems(newItems); }}
                             className="h-7 text-xs border border-dashed rounded px-1 w-full min-w-[80px]"
                           >
@@ -1257,21 +1152,17 @@ export default function InvoiceForm() {
                           </select>
                         </td>
                       )}
-                      <td className="text-right pt-3 px-1">
+                      <td className="doc-col-total text-right pt-3 px-1 tabular-nums">
                         {priceMode === "included" && item.vatType === "vat7" ? (
                           <span className="text-sm font-normal text-slate-800">{fmt((parseFloat(item.total || "0") / 1.07).toFixed(2))}</span>
                         ) : (
                           <span className="text-sm font-normal text-slate-800">{fmt(item.total)}</span>
                         )}
                       </td>
-                      <td className="text-center pt-2 px-0">
-                        <Button data-testid={`button-duplicate-item-${idx}`} variant="ghost" size="icon" className="h-7 w-7 text-slate-400 hover:text-white hover:bg-[var(--theme-primary)]" onClick={() => duplicateItem(idx)} title="คัดลอกแถว">
-                          <Copy className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 text-[#f94d4d] hover:text-white hover:bg-[#f94d4d]" onClick={() => removeItem(idx)} disabled={items.length === 1}>
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </td>
+                      <DocLineItemActions
+                        onRemove={() => removeItem(idx)}
+                        disableRemove={items.length === 1}
+                      />
                     </tr>
                   ))}
                 </tbody>

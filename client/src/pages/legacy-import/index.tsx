@@ -160,8 +160,8 @@ export default function LegacyImportPage() {
       const a = document.createElement("a");
       a.href = url;
       const filename = summary.companyName
-        ? `TRCloud_${summary.companyId}_${summary.companyName.replace(/[^ก-๙a-zA-Z0-9]/g, "_")}.zip`
-        : `TRCloud_${summary.companyId || "export"}.zip`;
+        ? `legacy_archive_${summary.companyId}_${summary.companyName.replace(/[^ก-๙a-zA-Z0-9]/g, "_")}.zip`
+        : `legacy_archive_${summary.companyId || "export"}.zip`;
       a.download = filename;
       a.click();
       window.URL.revokeObjectURL(url);
@@ -194,8 +194,8 @@ export default function LegacyImportPage() {
     <LegacyLayout>
       <div className="max-w-5xl mx-auto space-y-6">
         <div>
-          <h1 className="text-2xl font-bold text-slate-800" data-testid="text-page-title">นำเข้าข้อมูล TRCloud</h1>
-          <p className="text-sm text-slate-500 mt-1">Upload CSV จาก TRCloud ทีละลูกค้า → วิเคราะห์ → สร้าง ZIP → ดาวน์โหลด → ล้าง → ทำคนต่อไป</p>
+          <h1 className="text-2xl font-bold text-slate-800" data-testid="text-page-title">นำเข้า CSV คลังข้อมูลเดิม</h1>
+          <p className="text-sm text-slate-500 mt-1">อัปโหลด CSV จากโปรแกรมเดิม (หลายตารางต่อลูกค้า) → วิเคราะห์ → สร้าง ZIP → ดาวน์โหลด → ล้าง → ทำคนต่อไป</p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -427,7 +427,7 @@ export default function LegacyImportPage() {
                 <div className="text-sm text-blue-800">
                   <p className="font-medium mb-1">วิธีใช้งาน</p>
                   <ol className="list-decimal ml-4 space-y-1 text-blue-700">
-                    <li>Export CSV จาก TRCloud ของลูกค้า 1 ราย (ทุกตาราง)</li>
+                    <li>Export CSV จากโปรแกรมเดิมของลูกค้า 1 ราย (ทุกตาราง)</li>
                     <li>คลิก "เลือกไฟล์ CSV" แล้วเลือกไฟล์ทั้งหมด</li>
                     <li>กด "วิเคราะห์ข้อมูล" เพื่อตรวจสอบ</li>
                     <li>กด "สร้าง ZIP & ดาวน์โหลด" เพื่อเก็บ Archive</li>

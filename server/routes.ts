@@ -17,6 +17,7 @@ import { registerImportBatchRoutes } from "./routes/import-batch-routes";
 import { registerPdfTemplateRoutes, seedDefaultPdfTemplates } from "./routes/pdf-template-routes";
 import { registerManufacturingRoutes } from "./routes/manufacturing-routes";
 import { registerManufacturingModuleRoutes } from "./routes/manufacturing-module-routes";
+import { registerMesRoutes } from "./routes/mes-routes";
 import { registerExpenseRoutes } from "./routes/expense-routes";
 import { registerFixedAssetsRoutes } from "./routes/fixed-assets-routes";
 import { registerPosRoutes } from "./routes/pos-routes";
@@ -45,6 +46,7 @@ import { registerBudgetRoutes } from "./routes/budget-routes";
 import { registerFinancialAnalyticsRoutes } from "./routes/financial-analytics";
 import { registerFinancialManagementRoutes } from "./routes/financial-management";
 import { registerLegacyImportRoutes } from "./routes/legacy-import";
+import { registerDataMigrationRoutes } from "./routes/data-migration-routes";
 import { registerJobCostingRoutes } from "./routes/job-costing-routes";
 
 import { registerMiscRoutes } from "./routes/misc-routes";
@@ -158,6 +160,7 @@ export async function registerRoutes(
   seedDefaultPdfTemplates();
   registerManufacturingRoutes(app);
   registerManufacturingModuleRoutes(app);
+  registerMesRoutes(app);
   registerExpenseRoutes(app);
   registerFixedAssetsRoutes(app);
   registerPosRoutes(app);
@@ -187,6 +190,7 @@ export async function registerRoutes(
   registerFinancialAnalyticsRoutes(app);
   registerFinancialManagementRoutes(app);
   registerLegacyImportRoutes(app);
+  registerDataMigrationRoutes(app);
   registerJobCostingRoutes(app);
 
   

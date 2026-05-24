@@ -137,9 +137,10 @@ export default function LineSettingsPage() {
   });
 
   const { data: groups = [] } = useQuery<any[]>({
-    queryKey: ["/api/line-documents/groups"],
+    queryKey: ["/api/line-documents/groups", companyId],
     queryFn: async () => {
-      const r = await fetch(`/api/line-documents/groups`, { credentials: "include" });
+      const params = companyId ? `?companyId=${companyId}` : "";
+      const r = await fetch(`/api/line-documents/groups${params}`, { credentials: "include" });
       if (!r.ok) return [];
       return r.json();
     },
@@ -274,7 +275,8 @@ export default function LineSettingsPage() {
   const claimGroupMutation = useMutation({
     mutationFn: async ({ id, firmClientId }: { id: number; firmClientId: string }) => {
       const r = await apiRequest("POST", `/api/line-documents/groups/${id}/claim`, {
-        firmClientId: firmClientId && firmClientId !== "none" ? Number(firmClientId) : null,
+        firmClientId: firmClientId && firmClientId !== "none" && firmClientId !== "self" ? Number(firmClientId) : null,
+        companyId: companyId || undefined,
       });
       return r.json();
     },
@@ -694,7 +696,8 @@ export default function LineSettingsPage() {
                             createGroupMutation.mutate({
                               lineGroupId: groupForm.lineGroupId,
                               groupName: groupForm.groupName || null,
-                              firmClientId: groupForm.firmClientId && groupForm.firmClientId !== "none" ? Number(groupForm.firmClientId) : null,
+                              firmClientId: groupForm.firmClientId && groupForm.firmClientId !== "none" && groupForm.firmClientId !== "self" ? Number(groupForm.firmClientId) : null,
+                              companyId: companyId || undefined,
                               defaultDocumentType: groupForm.defaultDocumentType,
                             });
                           }}

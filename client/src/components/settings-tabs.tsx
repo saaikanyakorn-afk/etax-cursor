@@ -38,7 +38,7 @@ const SETTINGS_TABS: SettingsTab[] = [
   { label: "LINE", href: "/settings/line", icon: MessageCircle, adminOnly: true },
   { label: "ฟอร์มพิมพ์", href: "/settings/custom-forms", icon: Printer, adminOnly: true },
   { label: "ทั่วไป", href: "/settings/general", icon: Sliders, adminOnly: true },
-  { label: "ทริกเกอร์สต๊อก", href: "/settings/inventory-triggers", icon: Warehouse, adminOnly: true },
+  { label: "คลังสินค้า", href: "/settings/inventory-triggers", icon: Warehouse, adminOnly: true },
   { label: "แพ็คเกจโมดูล", href: "/settings/module-pricing", icon: Package, adminOnly: true },
   { label: "อัตราแลกเปลี่ยน", href: "/settings/exchange-rate", icon: TrendingUp, adminOnly: true, superAdminOnly: true },
 ];

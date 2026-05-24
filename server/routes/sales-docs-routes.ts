@@ -2,44 +2,57 @@ import type { Express, Request, Response } from "express";
 import { db } from "../db";
 import { storage } from "../storage";
 import { eq, desc, and, inArray, count, sql, isNull } from "drizzle-orm";
-import { salesOrders, invoices, salesOrderItems, quotations, companies, documentSettings, quotationItems, users, invoiceItems, journalEntries, journalLines, accounts, products, contacts, documentImportBatches, taxInvoices, taxInvoiceItems, receipts, receiptItems, receiptLinkedDocs, purchaseInvoices, expenses, commissionRules, commissionRecords, employees, liveCfOrders, salesCreditNotes, billingNotes, billingNoteLinkedDocs, purchaseRequests, bidComparisons, purchaseOrders, productBundles, purchaseDebitNotes, approvalRequests } from "@shared/schema";
+import { salesOrders, invoices, salesOrderItems, quotations, companies, documentSettings, quotationItems, users, invoiceItems, journalEntries, journalLines, accounts, products, contacts, documentImportBatches, taxInvoices, taxInvoiceItems, receipts, receiptItems, receiptLinkedDocs, purchaseInvoices, expenses, commissionRules, commissionRecords, employees, liveCfOrders, salesCreditNotes, salesCreditNoteItems, billingNotes, billingNoteLinkedDocs, purchaseRequests, bidComparisons, purchaseOrders, productBundles, purchaseDebitNotes, approvalRequests } from "@shared/schema";
 import { gte, lte, or } from "drizzle-orm";
 import { requireAuth, requireRole, requireAnyModule, getCompanyTenantId, checkDocOwnership } from "../route-middleware";
-import { getNextDocNo, validateDocNo, getNextJournalEntryNo, createAutoJournalEntry, resolvePaymentMethodAccountCode, logActivity, checkDocumentLimit, deleteStockMovementsForDoc, deleteJournalEntriesForDoc, recomputePaymentStatus, deductStockBundleAware, upsertWarehouseStockLevel, reverseWarehouseStockBundleAware, getInventoryTriggers } from "../route-helpers";
+import { getNextDocNo, validateDocNo, getNextJournalEntryNo, createAutoJournalEntry, resolvePaymentMethodAccountCode, logActivity, checkDocumentLimit, deleteStockMovementsForDoc, deleteJournalEntriesForDoc, recomputePaymentStatus, applyTaxInvoiceStockDeduction, upsertWarehouseStockLevel, reverseWarehouseStockBundleAware, getInventoryTriggers, type StockDeductLine } from "../route-helpers";
 import { assertSalesOrderReadyForInvoice, propagateUpstreamOnSalesChildCreate } from "../sales-chain-status";
 import { parsePagination, paginatedResponse } from "./pagination";
 import multer from "multer";
 import * as XLSX from "xlsx";
 import path from "path";
 import { parse as csvParse } from "csv-parse/sync";
+import { applyWarehouseIdsAfterInsert, attachWarehouseIdsToRows } from "../warehouse-line-items";
+import {
+  docImportUpload,
+  parseSpreadsheetFile,
+  parseDateBE as parseImportDateBE,
+  buildImportItems,
+  computeImportVat,
+  matchCustomer,
+} from "../utils/doc-spreadsheet-import";
 
 async function fetchInvoiceItems(invoiceId: number): Promise<any[]> {
   const rows = await db.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, invoiceId)).orderBy(invoiceItems.id);
   const extras = await db.execute(sql`SELECT id, warehouse_id AS "warehouseId" FROM invoice_items WHERE invoice_id = ${invoiceId} ORDER BY id`);
-  const warehouseMap: Record<number, number | null> = {};
-  for (const r of extras.rows as any[]) warehouseMap[r.id] = r.warehouseId ?? null;
-  return rows.map(r => ({ ...r, warehouseId: warehouseMap[r.id] ?? null }));
+  return attachWarehouseIdsToRows(rows, extras.rows as any[]);
 }
 async function fetchTaxInvoiceItems(taxInvoiceId: number): Promise<any[]> {
   const rows = await db.select().from(taxInvoiceItems).where(eq(taxInvoiceItems.taxInvoiceId, taxInvoiceId)).orderBy(taxInvoiceItems.id);
   const extras = await db.execute(sql`SELECT id, warehouse_id AS "warehouseId" FROM tax_invoice_items WHERE tax_invoice_id = ${taxInvoiceId} ORDER BY id`);
-  const warehouseMap: Record<number, number | null> = {};
-  for (const r of extras.rows as any[]) warehouseMap[r.id] = r.warehouseId ?? null;
-  return rows.map(r => ({ ...r, warehouseId: warehouseMap[r.id] ?? null }));
+  return attachWarehouseIdsToRows(rows, extras.rows as any[]);
 }
 async function fetchSalesOrderItems(salesOrderId: number): Promise<any[]> {
   const rows = await db.select().from(salesOrderItems).where(eq(salesOrderItems.salesOrderId, salesOrderId)).orderBy(salesOrderItems.id);
   const extras = await db.execute(sql`SELECT id, warehouse_id AS "warehouseId" FROM sales_order_items WHERE sales_order_id = ${salesOrderId} ORDER BY id`);
-  const warehouseMap: Record<number, number | null> = {};
-  for (const r of extras.rows as any[]) warehouseMap[r.id] = r.warehouseId ?? null;
-  return rows.map(r => ({ ...r, warehouseId: warehouseMap[r.id] ?? null }));
+  return attachWarehouseIdsToRows(rows, extras.rows as any[]);
 }
 async function fetchReceiptItems(receiptId: number): Promise<any[]> {
   const rows = await db.select().from(receiptItems).where(eq(receiptItems.receiptId, receiptId)).orderBy(receiptItems.id);
   const extras = await db.execute(sql`SELECT id, warehouse_id AS "warehouseId" FROM receipt_items WHERE receipt_id = ${receiptId} ORDER BY id`);
-  const warehouseMap: Record<number, number | null> = {};
-  for (const r of extras.rows as any[]) warehouseMap[r.id] = r.warehouseId ?? null;
-  return rows.map(r => ({ ...r, warehouseId: warehouseMap[r.id] ?? null }));
+  return attachWarehouseIdsToRows(rows, extras.rows as any[]);
+}
+
+function mapStockDeductLines(items: any[]): StockDeductLine[] {
+  return items
+    .filter((i: any) => i.productId && parseFloat(String(i.qty || "0")) > 0)
+    .map((i: any) => ({
+      productId: i.productId,
+      qty: parseFloat(String(i.qty)),
+      warehouseId: i.warehouseId ?? null,
+      unitPrice: String(i.unitPrice || "0"),
+      productName: i.productName || i.description,
+    }));
 }
 
 export function registerSalesDocsRoutes(app: Express) {
@@ -951,12 +964,7 @@ app.post("/api/invoices", requireAuth, requireAnyModule("sales", "ecommerce"), a
           };
         });
         const insertedItems = await tx.insert(invoiceItems).values(itemValues).returning({ id: invoiceItems.id });
-        // warehouse_id: column not in schema.ts, patch via raw SQL
-        for (let i = 0; i < items.length; i++) {
-          if (items[i].warehouseId) {
-            await tx.execute(sql`UPDATE invoice_items SET warehouse_id = ${Number(items[i].warehouseId)} WHERE id = ${insertedItems[i].id}`);
-          }
-        }
+        await applyWarehouseIdsAfterInsert(tx, "invoice_items", insertedItems, items);
       }
       return doc;
     });
@@ -1008,18 +1016,6 @@ app.post("/api/invoices", requireAuth, requireAnyModule("sales", "ecommerce"), a
     } catch (e: any) { console.error(`[Invoice] Auto journal error:`, e.message); }
     console.log(`[Invoice] t4 journal=${Date.now()-t0}ms`);
 
-    if (result.status === "approved" || result.status === "debtor") {
-      const deductItems = savedItems
-        .filter((i: any) => i.productId && parseFloat(String(i.qty || "0")) > 0)
-        .map((i: any) => ({ productId: i.productId, qty: parseFloat(String(i.qty)), warehouseId: i.warehouseId || null, unitPrice: String(i.unitPrice || "0"), productName: i.productName || i.description }));
-      if (deductItems.length > 0) {
-        const invCreateTriggers = await getInventoryTriggers(result.companyId);
-        if (invCreateTriggers.invoice_deduct) {
-          const docLabel = `ขายสินค้า ${result.invoiceNo}${result.customerName ? ` (${result.customerName})` : ""}`;
-          await deductStockBundleAware(deductItems, result.companyId, docLabel, "invoice", result.id, user.id).catch((err: any) => { console.error(`[Invoice-CREATE] deductStock failed for invoice#${result.id}:`, err.message); });
-        }
-      }
-    }
     try {
       await propagateUpstreamOnSalesChildCreate({
         quotationId: result.quotationId,
@@ -1085,7 +1081,8 @@ app.patch("/api/invoices/:id", requireAuth, requireAnyModule("sales", "ecommerce
               vatType: item.vatType || "vat7",
             };
           });
-          await tx.insert(invoiceItems).values(itemValues);
+          const insertedItems = await tx.insert(invoiceItems).values(itemValues).returning({ id: invoiceItems.id });
+          await applyWarehouseIdsAfterInsert(tx, "invoice_items", insertedItems, items);
         }
       }
     });
@@ -1095,7 +1092,6 @@ app.patch("/api/invoices/:id", requireAuth, requireAnyModule("sales", "ecommerce
     ]);
 
     let journalResult = null;
-    let stockDeductions: any[] = [];
     const statusChanged = body.status && body.status !== existing.status;
     const invoiceJournalStatuses = ["approved", "debtor"];
     const shouldCreateInvJournal = (statusChanged && invoiceJournalStatuses.includes(body.status)) || invoiceJournalStatuses.includes(updated.status);
@@ -1140,19 +1136,9 @@ app.patch("/api/invoices/:id", requireAuth, requireAnyModule("sales", "ecommerce
       } catch (e: any) {
         console.error(`[AutoJournal] Invoice ${updated.invoiceNo} failed:`, e.message);
       }
-
-      const deductItems = savedItems
-        .filter((i: any) => i.productId && parseFloat(String(i.qty || "0")) > 0)
-        .map((i: any) => ({ productId: i.productId, qty: parseFloat(String(i.qty)), warehouseId: i.warehouseId || null, unitPrice: String(i.unitPrice || "0"), productName: i.productName || i.description }));
-      const invPatchTriggers = await getInventoryTriggers(updated.companyId);
-      if (invPatchTriggers.invoice_deduct) {
-        const docLabel = `ขายสินค้า ${updated.invoiceNo}${updated.customerName ? ` (${updated.customerName})` : ""}`;
-        const deductions = await deductStockBundleAware(deductItems, updated.companyId, docLabel, "invoice", updated.id, user.id);
-        stockDeductions.push(...deductions);
-      }
     }
 
-    res.json({ ...updated, items: savedItems, journalResult, stockDeductions });
+    res.json({ ...updated, items: savedItems, journalResult });
   } catch (err: any) { res.status(400).json({ message: err.message }); }
 });
 
@@ -2038,15 +2024,12 @@ app.post("/api/tax-invoices", requireAuth, requireAnyModule("sales", "ecommerce"
     } catch (e) {}
 
     if (result.status === "approved") {
-      const deductTiItems = savedItems
-        .filter((i: any) => i.productId && parseFloat(String(i.qty || "0")) > 0)
-        .map((i: any) => ({ productId: i.productId, qty: parseFloat(String(i.qty)), warehouseId: i.warehouseId || null, unitPrice: String(i.unitPrice || "0"), productName: i.productName || i.description }));
+      const deductTiItems = mapStockDeductLines(savedItems);
       if (deductTiItems.length > 0) {
-        const tiCreateTriggers = await getInventoryTriggers(result.companyId);
-        if (tiCreateTriggers.invoice_deduct) {
-          const docLabelTi = `ขายสินค้า ${result.taxInvoiceNo}${result.customerName ? ` (${result.customerName})` : ""}`;
-          await deductStockBundleAware(deductTiItems, result.companyId, docLabelTi, "tax_invoice", result.id, user.id).catch((err: any) => { console.error(`[TIV-CREATE] deductStock failed for tiv#${result.id}:`, err.message); });
-        }
+        const docLabelTi = `ขายสินค้า ${result.taxInvoiceNo}${result.customerName ? ` (${result.customerName})` : ""}`;
+        await applyTaxInvoiceStockDeduction(
+          result.companyId, result.id, deductTiItems, docLabelTi, user.id,
+        ).catch((err: any) => { console.error(`[TIV-CREATE] stock failed for tiv#${result.id}:`, err.message); });
       }
     }
     try {
@@ -2073,6 +2056,7 @@ app.patch("/api/tax-invoices/:id", requireAuth, requireAnyModule("sales", "ecomm
     const [existing] = await db.select().from(taxInvoices).where(eq(taxInvoices.id, Number(req.params.id)));
     if (!existing) return res.status(404).json({ message: "ไม่พบใบกำกับภาษี" });
     { const ac = await checkDocOwnership(existing.companyId, req.user); if (!ac.allowed) return res.status(403).json({ message: ac.message }); }
+    const prevTiItems = await fetchTaxInvoiceItems(existing.id);
     const { items, ...body } = req.body;
     const updateData: any = {};
     const allowedFields = [
@@ -2250,14 +2234,12 @@ app.patch("/api/tax-invoices/:id", requireAuth, requireAnyModule("sales", "ecomm
         }
       } catch (e) {}
 
-      const deductItems2 = savedItems
-        .filter((i: any) => i.productId && parseFloat(String(i.qty || "0")) > 0)
-        .map((i: any) => ({ productId: i.productId, qty: parseFloat(String(i.qty)), warehouseId: i.warehouseId || null, unitPrice: String(i.unitPrice || "0"), productName: i.productName || i.description }));
-      const tiPatchTriggers = await getInventoryTriggers(updated.companyId);
-      if (tiPatchTriggers.invoice_deduct) {
-        const docLabel2 = `ขายสินค้า ${updated.taxInvoiceNo}${updated.customerName ? ` (${updated.customerName})` : ""}`;
-        await deductStockBundleAware(deductItems2, updated.companyId, docLabel2, "tax_invoice", updated.id, user.id);
-      }
+      const deductItems2 = mapStockDeductLines(savedItems);
+      const docLabel2 = `ขายสินค้า ${updated.taxInvoiceNo}${updated.customerName ? ` (${updated.customerName})` : ""}`;
+      await applyTaxInvoiceStockDeduction(
+        updated.companyId, updated.id, deductItems2, docLabel2, user.id,
+        mapStockDeductLines(prevTiItems),
+      );
     }
 
     const tivPatchInvoiceId = updated.invoiceId || existing.invoiceId;
@@ -3651,5 +3633,451 @@ app.get("/api/invoices/:id/issued-tiv-amount", requireAuth, async (req, res) => 
     res.status(500).json({ message: err.message });
   }
 });
+
+
+const _impUpload = docImportUpload;
+const _impParseFile = parseSpreadsheetFile;
+const _impParseDateBE = parseImportDateBE;
+const _impBuildItems = buildImportItems;
+const _impComputeVat = computeImportVat;
+const _impMatchCustomer = matchCustomer;
+
+// ===================== QUOTATION IMPORT =====================
+app.get("/api/quotations/import/template", (_req, res) => {
+  const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕½α╕íα╕öα╕¡α╕▓α╕óα╕╕","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç"];
+  const sample1 = ["QO6801001","01/01/2568","31/01/2568","C0001","α╕Üα╕ê. α╕òα╕▒α╕ºα╕¡α╕óα╣êα╕▓α╕ç α╕êα╕│α╕üα╕▒α╕ö","0105500000001","123 α╕û.α╕¬α╕╕α╕éα╕╕α╕íα╕ºα╕┤α╕ù α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕èα╕▓α╕ó","02-123-4567","info@example.com","30","P001","α╕Üα╕úα╕┤α╕üα╕▓α╕úα╕ùα╕│α╕Üα╕▒α╕ìα╕èα╕╡","α╕äα╣êα╕▓α╕Üα╕úα╕┤α╕üα╕▓α╕úα╕úα╕▓α╕óα╣Çα╕öα╕╖α╕¡α╕Ö","1","α╣Çα╕öα╕╖α╕¡α╕Ö","5000","0","vat7","excluded","",""];
+  const sample2 = ["QO6801001","","","","","","","","","","","","P002","α╕äα╣êα╕▓α╕êα╕▒α╕öα╕ùα╕│α╕çα╕Ü","α╕êα╕▒α╕öα╕ùα╕│α╕çα╕Üα╕üα╕▓α╕úα╣Çα╕çα╕┤α╕Ö","1","α╕èα╕╕α╕ö","15000","500","vat7","","",""];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([headers, sample1, sample2]);
+  ws["!cols"] = headers.map(() => ({ wch: 16 }));
+  XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╣Çα╕¬α╕Öα╕¡α╕úα╕▓α╕äα╕▓");
+  const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Disposition", 'attachment; filename="template_quotations.xlsx"');
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.send(buf);
+});
+
+app.post("/api/quotations/import/preview", requireAuth, requireAnyModule("sales", "ecommerce"), _impUpload.single("file"), async (req: any, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+    const companyId = Number(req.body.companyId);
+    if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+    const rawRows = _impParseFile(req.file.buffer, req.file.originalname);
+    if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+    if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+    const [companyProducts, companyContacts, existingRows] = await Promise.all([
+      db.select().from(products).where(eq(products.companyId, companyId)),
+      db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+      db.select({ n: quotations.quotationNo }).from(quotations).where(eq(quotations.companyId, companyId)),
+    ]);
+    const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+    const existingNos = new Set(existingRows.map(e => e.n));
+    const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"quotationNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"quotationDate","α╕ºα╕▒α╕Öα╕½α╕íα╕öα╕¡α╕▓α╕óα╕╕":"validUntil","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerCode","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"customerTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)":"creditDays","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refDoc" };
+    const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+    const grouped = new Map<string, any[]>(); let ai = 0;
+    for (const row of mapped) { const k = row.quotationNo || `__auto_${++ai}`; if (!row.quotationNo) row.quotationNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+    const documents: any[] = [];
+    for (const [key, rows] of Array.from(grouped.entries())) {
+      const first = rows[0];
+      const quotationDate = _impParseDateBE(first.quotationDate), validUntil = _impParseDateBE(first.validUntil);
+      const errors: string[] = [];
+      if (!quotationDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+      if (!first.customerName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓");
+      const isDuplicate = !!(first.quotationNo && existingNos.has(first.quotationNo));
+      if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+      const cm = _impMatchCustomer(first, companyContacts);
+      const { items, subtotal: rawSub } = _impBuildItems(rows, productCodeMap);
+      const priceMode = first.priceMode || "excluded", wht = 0;
+      const { vatAmount, subtotal, totalAmount } = _impComputeVat(items, rawSub, priceMode, wht);
+      documents.push({ key, quotationNo: first.quotationNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", quotationDate: quotationDate || "", validUntil: validUntil || "", customerCode: first.customerCode, customerName: first.customerName, customerTaxId: first.customerTaxId, customerAddress: first.customerAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, creditDays: parseInt(first.creditDays) || null, notes: first.notes, refDoc: first.refDoc, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, customerId: cm?.id || null, customerMatchName: cm ? (cm.name || cm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+    }
+    res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+app.post("/api/quotations/import/create", requireAuth, requireAnyModule("sales", "ecommerce"), async (req, res) => {
+  try {
+    if (!(await checkDocumentLimit(req, res))) return;
+    const user = req.user as any;
+    const { companyId, documents } = req.body;
+    if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+    const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+    for (const doc of documents) {
+      try {
+        if (doc.quotationNo && doc.quotationNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+          const dup = await db.select({ id: quotations.id }).from(quotations).where(and(eq(quotations.companyId, companyId), eq(quotations.quotationNo, doc.quotationNo)));
+          if (dup.length > 0) { skipped.push({ quotationNo: doc.quotationNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+        }
+        let quotationNo = doc.quotationNo;
+        if (!quotationNo || quotationNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") quotationNo = await getNextDocNo(companyId, "QO", quotations, quotations.quotationNo, quotations.companyId, doc.quotationDate);
+        const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+        if (!validItems.length) { errors.push({ quotationNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+        const result = await db.transaction(async (tx) => {
+          const [nd] = await tx.insert(quotations).values({ companyId, quotationNo, quotationDate: doc.quotationDate, validUntil: doc.validUntil || null, customerId: doc.customerId ? Number(doc.customerId) : null, customerCode: doc.customerCode || null, customerName: doc.customerName, customerAddress: doc.customerAddress || null, customerTaxId: doc.customerTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, creditDays: doc.creditDays ? Number(doc.creditDays) : null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), withholdingTax: String(doc.withholdingTax || "0"), status: "draft", priceMode: doc.priceMode || "excluded", docPrefix: "QO", notes: doc.notes || null, refDoc: doc.refDoc || null, createdBy: user.id }).returning();
+          for (const item of validItems) await tx.insert(quotationItems).values({ quotationId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+          return nd;
+        });
+        logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "quotation", entityId: String(result.id), entityName: quotationNo }).catch(() => {});
+        created.push({ quotationNo, id: result.id });
+      } catch (e: any) { errors.push({ quotationNo: doc.quotationNo || "(auto)", error: e.message }); }
+    }
+    const createdIds = created.map((c: any) => c.id);
+    if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "quotation", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+    res.json({ created, skipped, errors, total: documents.length });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+// ===================== TAX INVOICE IMPORT =====================
+app.get("/api/tax-invoices/import/template", (_req, res) => {
+  const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕äα╕úα╕Üα╕üα╕│α╕½α╕Öα╕ö","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç"];
+  const sample1 = ["TIV6801001","01/01/2568","31/01/2568","C0001","α╕Üα╕ê. α╕òα╕▒α╕ºα╕¡α╕óα╣êα╕▓α╕ç α╕êα╕│α╕üα╕▒α╕ö","0105500000001","123 α╕û.α╕¬α╕╕α╕éα╕╕α╕íα╕ºα╕┤α╕ù α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕èα╕▓α╕ó","02-123-4567","info@example.com","30","P001","α╕Üα╕úα╕┤α╕üα╕▓α╕úα╕ùα╕│α╕Üα╕▒α╕ìα╕èα╕╡","α╕äα╣êα╕▓α╕Üα╕úα╕┤α╕üα╕▓α╕úα╕úα╕▓α╕óα╣Çα╕öα╕╖α╕¡α╕Ö","1","α╣Çα╕öα╕╖α╕¡α╕Ö","5000","0","vat7","0","excluded","",""];
+  const sample2 = ["TIV6801001","","","","","","","","","","","","P002","α╕äα╣êα╕▓α╕êα╕▒α╕öα╕ùα╕│α╕çα╕Ü","α╕êα╕▒α╕öα╕ùα╕│α╕çα╕Üα╕üα╕▓α╕úα╣Çα╕çα╕┤α╕Ö","1","α╕èα╕╕α╕ö","15000","500","vat7","","","",""];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([headers, sample1, sample2]);
+  ws["!cols"] = headers.map(() => ({ wch: 16 }));
+  XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╕üα╕│α╕üα╕▒α╕Üα╕áα╕▓α╕⌐α╕╡");
+  const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Disposition", 'attachment; filename="template_tax_invoices.xlsx"');
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.send(buf);
+});
+
+app.post("/api/tax-invoices/import/preview", requireAuth, requireAnyModule("sales", "ecommerce"), _impUpload.single("file"), async (req: any, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+    const companyId = Number(req.body.companyId);
+    if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+    const rawRows = _impParseFile(req.file.buffer, req.file.originalname);
+    if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+    if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+    const [companyProducts, companyContacts, existingRows] = await Promise.all([
+      db.select().from(products).where(eq(products.companyId, companyId)),
+      db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+      db.select({ n: taxInvoices.taxInvoiceNo }).from(taxInvoices).where(eq(taxInvoices.companyId, companyId)),
+    ]);
+    const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+    const existingNos = new Set(existingRows.map(e => e.n));
+    const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"taxInvoiceNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"taxInvoiceDate","α╕ºα╕▒α╕Öα╕äα╕úα╕Üα╕üα╕│α╕½α╕Öα╕ö":"dueDate","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerCode","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"customerTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)":"creditDays","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó":"withholdingTax","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refDoc" };
+    const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+    const grouped = new Map<string, any[]>(); let ai = 0;
+    for (const row of mapped) { const k = row.taxInvoiceNo || `__auto_${++ai}`; if (!row.taxInvoiceNo) row.taxInvoiceNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+    const documents: any[] = [];
+    for (const [key, rows] of Array.from(grouped.entries())) {
+      const first = rows[0];
+      const taxInvoiceDate = _impParseDateBE(first.taxInvoiceDate), dueDate = _impParseDateBE(first.dueDate);
+      const errors: string[] = [];
+      if (!taxInvoiceDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+      if (!first.customerName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓");
+      const isDuplicate = !!(first.taxInvoiceNo && existingNos.has(first.taxInvoiceNo));
+      if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+      const cm = _impMatchCustomer(first, companyContacts);
+      const { items, subtotal: rawSub } = _impBuildItems(rows, productCodeMap);
+      const priceMode = first.priceMode || "excluded", wht = parseFloat(first.withholdingTax) || 0;
+      const { vatAmount, subtotal, totalAmount } = _impComputeVat(items, rawSub, priceMode, wht);
+      documents.push({ key, taxInvoiceNo: first.taxInvoiceNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", taxInvoiceDate: taxInvoiceDate || "", dueDate: dueDate || "", customerCode: first.customerCode, customerName: first.customerName, customerTaxId: first.customerTaxId, customerAddress: first.customerAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, creditDays: parseInt(first.creditDays) || null, notes: first.notes, refDoc: first.refDoc, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, customerId: cm?.id || null, customerMatchName: cm ? (cm.name || cm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+    }
+    res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+app.post("/api/tax-invoices/import/create", requireAuth, requireAnyModule("sales", "ecommerce"), async (req, res) => {
+  try {
+    if (!(await checkDocumentLimit(req, res))) return;
+    const user = req.user as any;
+    const { companyId, documents, autoJournal } = req.body;
+    if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+    const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+    for (const doc of documents) {
+      try {
+        if (doc.taxInvoiceNo && doc.taxInvoiceNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+          const dup = await db.select({ id: taxInvoices.id }).from(taxInvoices).where(and(eq(taxInvoices.companyId, companyId), eq(taxInvoices.taxInvoiceNo, doc.taxInvoiceNo)));
+          if (dup.length > 0) { skipped.push({ taxInvoiceNo: doc.taxInvoiceNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+        }
+        let taxInvoiceNo = doc.taxInvoiceNo;
+        if (!taxInvoiceNo || taxInvoiceNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") taxInvoiceNo = await getNextDocNo(companyId, "TIV", taxInvoices, taxInvoices.taxInvoiceNo, taxInvoices.companyId, doc.taxInvoiceDate);
+        const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+        if (!validItems.length) { errors.push({ taxInvoiceNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+        const result = await db.transaction(async (tx) => {
+          const [nd] = await tx.insert(taxInvoices).values({ companyId, taxInvoiceNo, taxInvoiceDate: doc.taxInvoiceDate, dueDate: doc.dueDate || null, customerId: doc.customerId ? Number(doc.customerId) : null, customerCode: doc.customerCode || null, customerName: doc.customerName, customerAddress: doc.customerAddress || null, customerTaxId: doc.customerTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, creditDays: doc.creditDays ? Number(doc.creditDays) : null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), withholdingTax: String(doc.withholdingTax || "0"), status: "approved", paymentStatus: "unpaid", priceMode: doc.priceMode || "excluded", docPrefix: "TIV", notes: doc.notes || null, refDoc: doc.refDoc || null, linkJournal: autoJournal ? true : false, createdBy: user.id }).returning();
+          for (const item of validItems) await tx.insert(taxInvoiceItems).values({ taxInvoiceId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+          return nd;
+        });
+        if (autoJournal) {
+          try {
+            await createAutoJournalEntry({ companyId: result.companyId, documentType: "tax_invoice", sourceDocType: "tax_invoice", sourceDocId: result.id, docDate: result.taxInvoiceDate, docNo: result.taxInvoiceNo, subtotal: String(result.subtotal), vatAmount: String(result.vatAmount), totalAmount: String(result.totalAmount), withholdingTax: String(result.withholdingTax || "0"), userId: user.id, customerName: result.customerName });
+          } catch (e: any) { console.error("[TIV Import] autoJournal:", e.message); }
+        }
+        logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "tax_invoice", entityId: String(result.id), entityName: taxInvoiceNo }).catch(() => {});
+        created.push({ taxInvoiceNo, id: result.id });
+      } catch (e: any) { errors.push({ taxInvoiceNo: doc.taxInvoiceNo || "(auto)", error: e.message }); }
+    }
+    const createdIds = created.map((c: any) => c.id);
+    if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "tax_invoice", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+    res.json({ created, skipped, errors, total: documents.length });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+// ===================== RECEIPT IMPORT =====================
+app.get("/api/receipts/import/template", (_req, res) => {
+  const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╕ºα╕┤α╕ÿα╕╡α╕èα╕│α╕úα╕░α╣Çα╕çα╕┤α╕Ö","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç"];
+  const sample1 = ["RC6801001","01/01/2568","C0001","α╕Üα╕ê. α╕òα╕▒α╕ºα╕¡α╕óα╣êα╕▓α╕ç α╕êα╕│α╕üα╕▒α╕ö","0105500000001","123 α╕û.α╕¬α╕╕α╕éα╕╕α╕íα╕ºα╕┤α╕ù α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕èα╕▓α╕ó","02-123-4567","info@example.com","α╣éα╕¡α╕Öα╣Çα╕çα╕┤α╕Ö","P001","α╕Üα╕úα╕┤α╕üα╕▓α╕úα╕ùα╕│α╕Üα╕▒α╕ìα╕èα╕╡","","1","α╣Çα╕öα╕╖α╕¡α╕Ö","5000","0","vat7","0","excluded","",""];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([headers, sample1]);
+  ws["!cols"] = headers.map(() => ({ wch: 16 }));
+  XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╕úα╕▒α╕Üα╣Çα╕çα╕┤α╕Ö");
+  const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Disposition", 'attachment; filename="template_receipts.xlsx"');
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.send(buf);
+});
+
+app.post("/api/receipts/import/preview", requireAuth, requireAnyModule("sales", "ecommerce"), _impUpload.single("file"), async (req: any, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+    const companyId = Number(req.body.companyId);
+    if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+    const rawRows = _impParseFile(req.file.buffer, req.file.originalname);
+    if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+    if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+    const [companyProducts, companyContacts, existingRows] = await Promise.all([
+      db.select().from(products).where(eq(products.companyId, companyId)),
+      db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+      db.select({ n: receipts.receiptNo }).from(receipts).where(eq(receipts.companyId, companyId)),
+    ]);
+    const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+    const existingNos = new Set(existingRows.map(e => e.n));
+    const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"receiptNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"receiptDate","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerCode","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"customerTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╕ºα╕┤α╕ÿα╕╡α╕èα╕│α╕úα╕░α╣Çα╕çα╕┤α╕Ö":"paymentMethod","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó":"withholdingTax","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refDoc" };
+    const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+    const grouped = new Map<string, any[]>(); let ai = 0;
+    for (const row of mapped) { const k = row.receiptNo || `__auto_${++ai}`; if (!row.receiptNo) row.receiptNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+    const documents: any[] = [];
+    for (const [key, rows] of Array.from(grouped.entries())) {
+      const first = rows[0];
+      const receiptDate = _impParseDateBE(first.receiptDate);
+      const errors: string[] = [];
+      if (!receiptDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+      if (!first.customerName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓");
+      const isDuplicate = !!(first.receiptNo && existingNos.has(first.receiptNo));
+      if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+      const cm = _impMatchCustomer(first, companyContacts);
+      const { items, subtotal: rawSub } = _impBuildItems(rows, productCodeMap);
+      const priceMode = first.priceMode || "excluded", wht = parseFloat(first.withholdingTax) || 0;
+      const { vatAmount, subtotal, totalAmount } = _impComputeVat(items, rawSub, priceMode, wht);
+      documents.push({ key, receiptNo: first.receiptNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", receiptDate: receiptDate || "", customerCode: first.customerCode, customerName: first.customerName, customerTaxId: first.customerTaxId, customerAddress: first.customerAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, paymentMethod: first.paymentMethod, notes: first.notes, refDoc: first.refDoc, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, customerId: cm?.id || null, customerMatchName: cm ? (cm.name || cm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+    }
+    res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+app.post("/api/receipts/import/create", requireAuth, requireAnyModule("sales", "ecommerce"), async (req, res) => {
+  try {
+    if (!(await checkDocumentLimit(req, res))) return;
+    const user = req.user as any;
+    const { companyId, documents, autoJournal } = req.body;
+    if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+    const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+    for (const doc of documents) {
+      try {
+        if (doc.receiptNo && doc.receiptNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+          const dup = await db.select({ id: receipts.id }).from(receipts).where(and(eq(receipts.companyId, companyId), eq(receipts.receiptNo, doc.receiptNo)));
+          if (dup.length > 0) { skipped.push({ receiptNo: doc.receiptNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+        }
+        let receiptNo = doc.receiptNo;
+        if (!receiptNo || receiptNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") receiptNo = await getNextDocNo(companyId, "RC", receipts, receipts.receiptNo, receipts.companyId, doc.receiptDate);
+        const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+        if (!validItems.length) { errors.push({ receiptNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+        const result = await db.transaction(async (tx) => {
+          const [nd] = await tx.insert(receipts).values({ companyId, receiptNo, receiptDate: doc.receiptDate, customerId: doc.customerId ? Number(doc.customerId) : null, customerCode: doc.customerCode || null, customerName: doc.customerName, customerAddress: doc.customerAddress || null, customerTaxId: doc.customerTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, paymentMethod: doc.paymentMethod || null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), withholdingTax: String(doc.withholdingTax || "0"), status: "approved", priceMode: doc.priceMode || "excluded", docPrefix: "RC", notes: doc.notes || null, refDoc: doc.refDoc || null, linkJournal: autoJournal ? true : false, createdBy: user.id }).returning();
+          for (const item of validItems) await tx.insert(receiptItems).values({ receiptId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+          return nd;
+        });
+        if (autoJournal) {
+          try {
+            await createAutoJournalEntry({ companyId: result.companyId, documentType: "receipt", sourceDocType: "receipt", sourceDocId: result.id, docDate: result.receiptDate, docNo: result.receiptNo, subtotal: String(result.subtotal), vatAmount: String(result.vatAmount), totalAmount: String(result.totalAmount), withholdingTax: String(result.withholdingTax || "0"), userId: user.id, customerName: result.customerName });
+          } catch (e: any) { console.error("[RC Import] autoJournal:", e.message); }
+        }
+        logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "receipt", entityId: String(result.id), entityName: receiptNo }).catch(() => {});
+        created.push({ receiptNo, id: result.id });
+      } catch (e: any) { errors.push({ receiptNo: doc.receiptNo || "(auto)", error: e.message }); }
+    }
+    const createdIds = created.map((c: any) => c.id);
+    if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "receipt", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+    res.json({ created, skipped, errors, total: documents.length });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+// ===================== SALES ORDER IMPORT =====================
+app.get("/api/sales-orders/import/template", (_req, res) => {
+  const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç"];
+  const sample1 = ["SO6801001","01/01/2568","C0001","α╕Üα╕ê. α╕òα╕▒α╕ºα╕¡α╕óα╣êα╕▓α╕ç α╕êα╕│α╕üα╕▒α╕ö","0105500000001","123 α╕û.α╕¬α╕╕α╕éα╕╕α╕íα╕ºα╕┤α╕ù α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕èα╕▓α╕ó","02-123-4567","info@example.com","30","P001","α╕Üα╕úα╕┤α╕üα╕▓α╕úα╕ùα╕│α╕Üα╕▒α╕ìα╕èα╕╡","","1","α╣Çα╕öα╕╖α╕¡α╕Ö","5000","0","vat7","excluded","",""];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([headers, sample1]);
+  ws["!cols"] = headers.map(() => ({ wch: 16 }));
+  XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╕¬α╕▒α╣êα╕çα╕éα╕▓α╕ó");
+  const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Disposition", 'attachment; filename="template_sales_orders.xlsx"');
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.send(buf);
+});
+
+app.post("/api/sales-orders/import/preview", requireAuth, requireAnyModule("sales", "ecommerce"), _impUpload.single("file"), async (req: any, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+    const companyId = Number(req.body.companyId);
+    if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+    const rawRows = _impParseFile(req.file.buffer, req.file.originalname);
+    if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+    if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+    const [companyProducts, companyContacts, existingRows] = await Promise.all([
+      db.select().from(products).where(eq(products.companyId, companyId)),
+      db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+      db.select({ n: salesOrders.orderNo }).from(salesOrders).where(eq(salesOrders.companyId, companyId)),
+    ]);
+    const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+    const existingNos = new Set(existingRows.map(e => e.n));
+    const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"orderNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"orderDate","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerCode","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"customerTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)":"creditDays","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refDoc" };
+    const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+    const grouped = new Map<string, any[]>(); let ai = 0;
+    for (const row of mapped) { const k = row.orderNo || `__auto_${++ai}`; if (!row.orderNo) row.orderNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+    const documents: any[] = [];
+    for (const [key, rows] of Array.from(grouped.entries())) {
+      const first = rows[0];
+      const orderDate = _impParseDateBE(first.orderDate);
+      const errors: string[] = [];
+      if (!orderDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+      if (!first.customerName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓");
+      const isDuplicate = !!(first.orderNo && existingNos.has(first.orderNo));
+      if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+      const cm = _impMatchCustomer(first, companyContacts);
+      const { items, subtotal: rawSub } = _impBuildItems(rows, productCodeMap);
+      const priceMode = first.priceMode || "excluded", wht = 0;
+      const { vatAmount, subtotal, totalAmount } = _impComputeVat(items, rawSub, priceMode, wht);
+      documents.push({ key, orderNo: first.orderNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", orderDate: orderDate || "", customerCode: first.customerCode, customerName: first.customerName, customerTaxId: first.customerTaxId, customerAddress: first.customerAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, creditDays: parseInt(first.creditDays) || null, notes: first.notes, refDoc: first.refDoc, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, customerId: cm?.id || null, customerMatchName: cm ? (cm.name || cm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+    }
+    res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+app.post("/api/sales-orders/import/create", requireAuth, requireAnyModule("sales", "ecommerce"), async (req, res) => {
+  try {
+    if (!(await checkDocumentLimit(req, res))) return;
+    const user = req.user as any;
+    const { companyId, documents } = req.body;
+    if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+    const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+    for (const doc of documents) {
+      try {
+        if (doc.orderNo && doc.orderNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+          const dup = await db.select({ id: salesOrders.id }).from(salesOrders).where(and(eq(salesOrders.companyId, companyId), eq(salesOrders.orderNo, doc.orderNo)));
+          if (dup.length > 0) { skipped.push({ orderNo: doc.orderNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+        }
+        let orderNo = doc.orderNo;
+        if (!orderNo || orderNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") orderNo = await getNextDocNo(companyId, "SO", salesOrders, salesOrders.orderNo, salesOrders.companyId, doc.orderDate);
+        const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+        if (!validItems.length) { errors.push({ orderNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+        const result = await db.transaction(async (tx) => {
+          const [nd] = await tx.insert(salesOrders).values({ companyId, orderNo, orderDate: doc.orderDate, customerId: doc.customerId ? Number(doc.customerId) : null, customerCode: doc.customerCode || null, customerName: doc.customerName, customerAddress: doc.customerAddress || null, customerTaxId: doc.customerTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, creditDays: doc.creditDays ? Number(doc.creditDays) : null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), withholdingTax: String(doc.withholdingTax || "0"), status: "pending", channel: "direct", priceMode: doc.priceMode || "excluded", docPrefix: "SO", notes: doc.notes || null, refDoc: doc.refDoc || null, createdBy: user.id }).returning();
+          for (const item of validItems) await tx.insert(salesOrderItems).values({ salesOrderId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+          return nd;
+        });
+        logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "sales_order", entityId: String(result.id), entityName: orderNo }).catch(() => {});
+        created.push({ orderNo, id: result.id });
+      } catch (e: any) { errors.push({ orderNo: doc.orderNo || "(auto)", error: e.message }); }
+    }
+    const createdIds = created.map((c: any) => c.id);
+    if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "sales_order", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+    res.json({ created, skipped, errors, total: documents.length });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+// ===================== CREDIT NOTE IMPORT =====================
+app.get("/api/credit-notes/import/template", (_req, res) => {
+  const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╣Çα╕½α╕òα╕╕α╕£α╕Ñ","α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣âα╕Üα╕üα╕│α╕üα╕▒α╕Üα╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕"];
+  const sample1 = ["CN6801001","01/01/2568","C0001","α╕Üα╕ê. α╕òα╕▒α╕ºα╕¡α╕óα╣êα╕▓α╕ç α╕êα╕│α╕üα╕▒α╕ö","0105500000001","123 α╕û.α╕¬α╕╕α╕éα╕╕α╕íα╕ºα╕┤α╕ù α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕èα╕▓α╕ó","02-123-4567","info@example.com","α╕¬α╕┤α╕Öα╕äα╣ëα╕▓α╕èα╕│α╕úα╕╕α╕ö","TIV-001","P001","α╕¬α╕┤α╕Öα╕äα╣ëα╕▓α╕äα╕╖α╕Ö","","1","α╕èα╕┤α╣ëα╕Ö","1000","0","vat7","0","excluded",""];
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([headers, sample1]);
+  ws["!cols"] = headers.map(() => ({ wch: 16 }));
+  XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╕Ñα╕öα╕½α╕Öα╕╡α╣ë");
+  const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+  res.setHeader("Content-Disposition", 'attachment; filename="template_credit_notes.xlsx"');
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.send(buf);
+});
+
+app.post("/api/credit-notes/import/preview", requireAuth, requireAnyModule("sales", "ecommerce"), _impUpload.single("file"), async (req: any, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+    const companyId = Number(req.body.companyId);
+    if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+    const rawRows = _impParseFile(req.file.buffer, req.file.originalname);
+    if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+    if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+    const [companyProducts, companyContacts, existingRows] = await Promise.all([
+      db.select().from(products).where(eq(products.companyId, companyId)),
+      db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+      db.select({ n: salesCreditNotes.creditNoteNo }).from(salesCreditNotes).where(eq(salesCreditNotes.companyId, companyId)),
+    ]);
+    const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+    const existingNos = new Set(existingRows.map(e => e.n));
+    const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"creditNoteNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"creditNoteDate","α╕úα╕½α╕▒α╕¬α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerCode","α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"customerTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕Ñα╕╣α╕üα╕äα╣ëα╕▓":"customerAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╣Çα╕½α╕òα╕╕α╕£α╕Ñ":"reason","α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣âα╕Üα╕üα╕│α╕üα╕▒α╕Üα╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refTaxInvoiceNo","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó":"withholdingTax","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes" };
+    const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+    const grouped = new Map<string, any[]>(); let ai = 0;
+    for (const row of mapped) { const k = row.creditNoteNo || `__auto_${++ai}`; if (!row.creditNoteNo) row.creditNoteNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+    const documents: any[] = [];
+    for (const [key, rows] of Array.from(grouped.entries())) {
+      const first = rows[0];
+      const creditNoteDate = _impParseDateBE(first.creditNoteDate);
+      const errors: string[] = [];
+      if (!creditNoteDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+      if (!first.customerName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕Ñα╕╣α╕üα╕äα╣ëα╕▓");
+      const isDuplicate = !!(first.creditNoteNo && existingNos.has(first.creditNoteNo));
+      if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+      const cm = _impMatchCustomer(first, companyContacts);
+      const { items, subtotal: rawSub } = _impBuildItems(rows, productCodeMap);
+      const priceMode = first.priceMode || "excluded", wht = parseFloat(first.withholdingTax) || 0;
+      const { vatAmount, subtotal, totalAmount } = _impComputeVat(items, rawSub, priceMode, wht);
+      documents.push({ key, creditNoteNo: first.creditNoteNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", creditNoteDate: creditNoteDate || "", customerCode: first.customerCode, customerName: first.customerName, customerTaxId: first.customerTaxId, customerAddress: first.customerAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, reason: first.reason, refTaxInvoiceNo: first.refTaxInvoiceNo, notes: first.notes, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, customerId: cm?.id || null, customerMatchName: cm ? (cm.name || cm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+    }
+    res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
+app.post("/api/credit-notes/import/create", requireAuth, requireAnyModule("sales", "ecommerce"), async (req, res) => {
+  try {
+    if (!(await checkDocumentLimit(req, res))) return;
+    const user = req.user as any;
+    const { companyId, documents, autoJournal } = req.body;
+    if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+    const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+    for (const doc of documents) {
+      try {
+        if (doc.creditNoteNo && doc.creditNoteNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+          const dup = await db.select({ id: salesCreditNotes.id }).from(salesCreditNotes).where(and(eq(salesCreditNotes.companyId, companyId), eq(salesCreditNotes.creditNoteNo, doc.creditNoteNo)));
+          if (dup.length > 0) { skipped.push({ creditNoteNo: doc.creditNoteNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+        }
+        let creditNoteNo = doc.creditNoteNo;
+        if (!creditNoteNo || creditNoteNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") creditNoteNo = await getNextDocNo(companyId, "CN", salesCreditNotes, salesCreditNotes.creditNoteNo, salesCreditNotes.companyId, doc.creditNoteDate);
+        const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+        if (!validItems.length) { errors.push({ creditNoteNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+        const result = await db.transaction(async (tx) => {
+          const [nd] = await tx.insert(salesCreditNotes).values({ companyId, creditNoteNo, creditNoteDate: doc.creditNoteDate, customerId: doc.customerId ? Number(doc.customerId) : null, customerCode: doc.customerCode || null, customerName: doc.customerName, customerAddress: doc.customerAddress || null, customerTaxId: doc.customerTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, reason: doc.reason || null, refTaxInvoiceNo: doc.refTaxInvoiceNo || null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), status: "approved", priceMode: doc.priceMode || "excluded", docPrefix: "CN", notes: doc.notes || null, linkJournal: autoJournal ? true : false, createdBy: user.id }).returning();
+          for (const item of validItems) await tx.insert(salesCreditNoteItems).values({ creditNoteId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+          return nd;
+        });
+        if (autoJournal) {
+          try {
+            await createAutoJournalEntry({ companyId: result.companyId, documentType: "credit_note", sourceDocType: "credit_note", sourceDocId: result.id, docDate: result.creditNoteDate, docNo: result.creditNoteNo, subtotal: String(result.subtotal), vatAmount: String(result.vatAmount), totalAmount: String(result.totalAmount), withholdingTax: "0", userId: user.id, customerName: result.customerName });
+          } catch (e: any) { console.error("[CN Import] autoJournal:", e.message); }
+        }
+        logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "credit_note", entityId: String(result.id), entityName: creditNoteNo }).catch(() => {});
+        created.push({ creditNoteNo, id: result.id });
+      } catch (e: any) { errors.push({ creditNoteNo: doc.creditNoteNo || "(auto)", error: e.message }); }
+    }
+    const createdIds = created.map((c: any) => c.id);
+    if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "credit_note", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+    res.json({ created, skipped, errors, total: documents.length });
+  } catch (err: any) { res.status(500).json({ message: err.message }); }
+});
+
 
 }

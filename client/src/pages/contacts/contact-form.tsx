@@ -133,16 +133,21 @@ const ContactFormInner = memo(function ContactFormInner({
     }
   }, [editingId, selectedCompanyId, setForm]);
 
+  const fetchNextCodeForType = useCallback((type: string) => {
+    if (!selectedCompanyId || !contactSettings?.autoCode) return;
+    fetch(`/api/contacts/next-code?companyId=${selectedCompanyId}&type=${encodeURIComponent(type)}`, { credentials: "include" })
+      .then(r => { if (!r.ok) throw new Error("failed"); return r.json(); })
+      .then(({ code }) => setForm(f => ({ ...f, code })))
+      .catch(() => {});
+  }, [selectedCompanyId, contactSettings?.autoCode, setForm]);
+
   useEffect(() => {
     if (!editingId && contactSettings?.autoCode && selectedCompanyId) {
-      fetch(`/api/contacts/next-code?companyId=${selectedCompanyId}`, { credentials: "include" })
-        .then(r => { if (!r.ok) throw new Error("failed"); return r.json(); })
-        .then(({ code }) => {
-          setForm(f => ({ ...f, code, type: contactSettings.defaultType || "customer", creditDays: contactSettings.defaultCreditDays || 30 }));
-        })
-        .catch(() => {});
+      const t = contactSettings.defaultType || "customer";
+      fetchNextCodeForType(t);
+      setForm(f => ({ ...f, type: t, creditDays: contactSettings.defaultCreditDays || 30 }));
     }
-  }, [editingId, selectedCompanyId, contactSettings, setForm]);
+  }, [editingId, selectedCompanyId, contactSettings, setForm, fetchNextCodeForType]);
 
   const { data: duplicates = [] } = useQuery<Contact[]>({
     queryKey: ["/api/contacts/check-duplicates", selectedCompanyId, debouncedCode, debouncedName, debouncedTaxId, editingId],
@@ -178,9 +183,16 @@ const ContactFormInner = memo(function ContactFormInner({
       }
       return r.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/contacts"] });
-      toast({ title: "เพิ่มคู่ค้าสำเร็จ", variant: "success" as any });
+      queryClient.invalidateQueries({ queryKey: ["/api/firm-clients"] });
+      let description: string | undefined;
+      if (data?.firmClientSync === "created") {
+        description = "สร้างลูกค้าในบริหารสำนักงานและเพิ่มบนบอร์ด eTax Center แล้ว";
+      } else if (data?.firmClientSync === "linked") {
+        description = "เชื่อมกับลูกค้าในบริหารสำนักงานแล้ว";
+      }
+      toast({ title: "เพิ่มคู่ค้าสำเร็จ", description, variant: "success" as any });
       navigate("/contacts/list");
     },
     onError: (err: any) => toast({ title: "เกิดข้อผิดพลาด", description: err.message, variant: "destructive" }),
@@ -197,9 +209,18 @@ const ContactFormInner = memo(function ContactFormInner({
       if (!r.ok) throw new Error((await r.json()).message);
       return r.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/contacts"] });
-      toast({ title: "แก้ไขคู่ค้าสำเร็จ", variant: "success" as any });
+      queryClient.invalidateQueries({ queryKey: ["/api/firm-clients"] });
+      const description =
+        data?.firmClientSync === "updated"
+          ? "อัปเดตข้อมูลลูกค้าในบริหารสำนักงานแล้ว"
+          : data?.firmClientSync === "created"
+            ? "สร้างลูกค้าในบริหารสำนักงานแล้ว"
+            : data?.firmClientSync === "linked"
+              ? "เชื่อมกับลูกค้าในบริหารสำนักงานแล้ว"
+              : undefined;
+      toast({ title: "แก้ไขคู่ค้าสำเร็จ", description, variant: "success" as any });
       navigate("/contacts/list");
     },
     onError: (err: any) => toast({ title: "เกิดข้อผิดพลาด", description: err.message, variant: "destructive" }),
@@ -275,7 +296,14 @@ const ContactFormInner = memo(function ContactFormInner({
             </div>
             <div>
               <Label>ประเภท</Label>
-              <Select data-testid="select-type" value={form.type} onValueChange={v => setField("type", v)}>
+              <Select
+                data-testid="select-type"
+                value={form.type}
+                onValueChange={v => {
+                  setField("type", v);
+                  if (!editingId && contactSettings?.autoCode) fetchNextCodeForType(v);
+                }}
+              >
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="customer">ลูกค้า</SelectItem>

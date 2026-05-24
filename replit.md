@@ -611,7 +611,7 @@ process.env.DB_PROD_URL
 - **✅ Production token (etaxerp) regenerated 2026-05-04** — confirmed working from both Replit and production server
 - **Token lives in `.git/config`** — retrieve via `git remote get-url github-production` in code_execution → extract from URL
 - **Token suffix (last 5 chars): `kkRTt`** — verify this matches; if different, token was changed/regenerated
-- **Production PAT (for push)**: stored only in `.git/config` / Replit Secrets — **never paste full token in repo files**
+- **Production PAT (for push)**: stored in Replit Secrets / `.git/config` only — never commit the token value
 - **ONLY safe push method = GitHub API PUT (single file)** — tested 2026-05-04 ✅
   ```
   STEP 1 — Get token from .git/config (NOT env var — GITHUB_PAT_PRODUCTION is a trap):

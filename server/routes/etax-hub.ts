@@ -8,6 +8,60 @@ import { saveBufferLocally } from "../replit_integrations/object_storage/routes"
 import multer from "multer";
 import { decodeMulterFilename } from "../utils/safe-filename";
 
+/** LINE docs for the accounting firm's own books use companyId + null firmClientId ("สำนักงานของเรา"). */
+type ClientDocLineScope = {
+  companyId: number | null;
+  firmClientIds: number[];
+  officeSelfOnly: boolean;
+};
+
+function parseClientDocQuery(req: Request): {
+  companyId: number | null;
+  firmClientIdParam: number | null;
+  officeSelfOnly: boolean;
+} {
+  const companyId = req.query.companyId ? Number(req.query.companyId) : null;
+  const firmClientRaw = req.query.firmClientId;
+  const officeSelfOnly = firmClientRaw === "self" || firmClientRaw === "office";
+  const firmClientIdParam =
+    firmClientRaw && !officeSelfOnly && firmClientRaw !== "all" ? Number(firmClientRaw) : null;
+  return { companyId, firmClientIdParam, officeSelfOnly };
+}
+
+async function resolveClientDocLineScope(
+  companyId: number | null,
+  firmClientIdParam: number | null,
+  officeSelfOnly: boolean,
+): Promise<ClientDocLineScope> {
+  if (officeSelfOnly && companyId) {
+    return { companyId, firmClientIds: [], officeSelfOnly: true };
+  }
+  if (firmClientIdParam) {
+    return { companyId, firmClientIds: [firmClientIdParam], officeSelfOnly: false };
+  }
+  if (companyId) {
+    const cls = await db.select({ id: firmClients.id }).from(firmClients).where(eq(firmClients.companyId, companyId));
+    return { companyId, firmClientIds: cls.map(c => c.id), officeSelfOnly: false };
+  }
+  return { companyId: null, firmClientIds: [], officeSelfOnly: false };
+}
+
+function lineDocumentsScopeWhere(tenantId: number, scope: ClientDocLineScope) {
+  const base = [eq(lineDocuments.tenantId, tenantId)];
+  if (scope.officeSelfOnly && scope.companyId) {
+    return and(...base, eq(lineDocuments.companyId, scope.companyId), isNull(lineDocuments.firmClientId));
+  }
+  const orParts: ReturnType<typeof eq>[] = [];
+  if (scope.firmClientIds.length > 0) {
+    orParts.push(inArray(lineDocuments.firmClientId, scope.firmClientIds) as any);
+  }
+  if (scope.companyId) {
+    orParts.push(and(eq(lineDocuments.companyId, scope.companyId), isNull(lineDocuments.firmClientId)) as any);
+  }
+  if (orParts.length === 0) return null;
+  return and(...base, orParts.length === 1 ? orParts[0] : or(...orParts)!);
+}
+
 async function syncUpdateAttachmentsToDocs(
   itemId: number,
   attachments: any[],
@@ -650,6 +704,7 @@ export function registerEtaxHubRoutes(app: Express) {
         .orderBy(asc(firmClients.name));
 
       const allCompanies = fcRows.map(fc => ({
+        firmClientId: fc.id,
         id: fc.companyId!,
         name: fc.name,
         taxId: fc.taxId,
@@ -677,9 +732,15 @@ export function registerEtaxHubRoutes(app: Express) {
 
       const companyMap = new Map(allCompanies.map(c => [c.name, c]));
 
-      const existingItemsFull = await db.select({ id: workBoardItems.id, name: workBoardItems.name, cellValues: workBoardItems.cellValues }).from(workBoardItems)
+      const existingItemsFull = await db.select({
+        id: workBoardItems.id,
+        name: workBoardItems.name,
+        cellValues: workBoardItems.cellValues,
+        firmClientId: workBoardItems.firmClientId,
+      }).from(workBoardItems)
         .where(eq(workBoardItems.boardId, boardId));
       let updated = 0;
+      let linked = 0;
       for (const item of existingItemsFull) {
         const company = companyMap.get(item.name);
         if (!company) continue;
@@ -693,8 +754,14 @@ export function registerEtaxHubRoutes(app: Express) {
           cv[String(personColId)] = String(company.assignedTo);
           changed = true;
         }
-        if (changed) {
-          await db.update(workBoardItems).set({ cellValues: JSON.stringify(cv) }).where(eq(workBoardItems.id, item.id));
+        const patch: Record<string, unknown> = {};
+        if (changed) patch.cellValues = JSON.stringify(cv);
+        if (!item.firmClientId && company.firmClientId) {
+          patch.firmClientId = company.firmClientId;
+          linked++;
+        }
+        if (Object.keys(patch).length > 0) {
+          await db.update(workBoardItems).set(patch).where(eq(workBoardItems.id, item.id));
           updated++;
         }
       }
@@ -735,7 +802,12 @@ export function registerEtaxHubRoutes(app: Express) {
             cellValues[String(personColId)] = String(c.assignedTo);
           }
           return {
-            boardId, groupId, name: c.name, position: nextPos++, createdBy: user.id,
+            boardId,
+            groupId,
+            name: c.name,
+            position: nextPos++,
+            createdBy: user.id,
+            firmClientId: c.firmClientId,
             cellValues: JSON.stringify(cellValues),
           };
         });
@@ -744,6 +816,7 @@ export function registerEtaxHubRoutes(app: Express) {
 
       const parts = [];
       if (newCompanies.length > 0) parts.push(`นำเข้า ${newCompanies.length} บริษัทใหม่`);
+      if (linked > 0) parts.push(`เชื่อม firm client ${linked} รายการ`);
       if (updated > 0) parts.push(`อัพเดทข้อมูล ${updated} บริษัท`);
       if (removed > 0) parts.push(`ลบรายการเก่า ${removed} รายการ`);
       if (parts.length === 0) parts.push("ข้อมูลครบถ้วนแล้ว ไม่มีการเปลี่ยนแปลง");
@@ -2766,19 +2839,14 @@ export function registerEtaxHubRoutes(app: Express) {
   app.get("/api/client-documents/monthly-summary", requireAuth, async (req, res) => {
     try {
       const user = req.user as any;
-      const companyId = req.query.companyId ? Number(req.query.companyId) : null;
-      const firmClientIdParam = req.query.firmClientId ? Number(req.query.firmClientId) : null;
+      const { companyId, firmClientIdParam, officeSelfOnly } = parseClientDocQuery(req);
+      const lineScope = await resolveClientDocLineScope(companyId, firmClientIdParam, officeSelfOnly);
+      const clientIds = lineScope.officeSelfOnly ? [] : lineScope.firmClientIds;
 
-      let clientIds: number[] = [];
-      if (firmClientIdParam) {
-        clientIds = [firmClientIdParam];
-      } else if (companyId) {
-        const cls = await db.select({ id: firmClients.id }).from(firmClients).where(eq(firmClients.companyId, companyId));
-        clientIds = cls.map(c => c.id);
-      }
-      if (clientIds.length === 0) return res.json([]);
+      if (!lineScope.companyId && clientIds.length === 0) return res.json([]);
 
-      const linkRows = await db.select({
+      const linkRows = clientIds.length > 0 && !lineScope.officeSelfOnly
+        ? await db.select({
         month: clientUploadLinks.month,
         year: clientUploadLinks.year,
         linkCount: sql<number>`count(DISTINCT CASE WHEN (${clientUploadFiles.category} IS NULL OR ${clientUploadFiles.category} != 'พนักงานอัปโหลด') AND (${clientUploadFiles.source} IS NULL OR ${clientUploadFiles.source} != 'board') THEN ${clientUploadFiles.id} END)`,
@@ -2794,19 +2862,20 @@ export function registerEtaxHubRoutes(app: Express) {
           sql`${clientUploadLinks.month} IS NOT NULL`,
           sql`${clientUploadLinks.year} IS NOT NULL`,
         ))
-        .groupBy(clientUploadLinks.month, clientUploadLinks.year);
+        .groupBy(clientUploadLinks.month, clientUploadLinks.year)
+        : [];
 
-      const lineRows = await db.select({
+      const lineScopeWhere = lineDocumentsScopeWhere(user.tenantId, lineScope);
+      const lineRows = lineScopeWhere
+        ? await db.select({
         month: sql<number>`EXTRACT(MONTH FROM ${lineDocuments.createdAt})::int`,
         year: sql<number>`EXTRACT(YEAR FROM ${lineDocuments.createdAt})::int`,
         lineCount: sql<number>`count(*)`,
       })
         .from(lineDocuments)
-        .where(and(
-          eq(lineDocuments.tenantId, user.tenantId),
-          inArray(lineDocuments.firmClientId, clientIds),
-        ))
-        .groupBy(sql`EXTRACT(MONTH FROM ${lineDocuments.createdAt})`, sql`EXTRACT(YEAR FROM ${lineDocuments.createdAt})`);
+        .where(lineScopeWhere)
+        .groupBy(sql`EXTRACT(MONTH FROM ${lineDocuments.createdAt})`, sql`EXTRACT(YEAR FROM ${lineDocuments.createdAt})`)
+        : [];
 
       const monthMap = new Map<string, any>();
       const thaiMonths = ["มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
@@ -2841,28 +2910,22 @@ export function registerEtaxHubRoutes(app: Express) {
   app.get("/api/client-documents/month-files", requireAuth, async (req, res) => {
     try {
       const user = req.user as any;
-      const companyId = req.query.companyId ? Number(req.query.companyId) : null;
-      const firmClientIdParam = req.query.firmClientId ? Number(req.query.firmClientId) : null;
+      const { companyId, firmClientIdParam, officeSelfOnly } = parseClientDocQuery(req);
       const month = req.query.month ? Number(req.query.month) : null;
       const year = req.query.year ? Number(req.query.year) : null;
       const source = String(req.query.source || "link");
 
       if (!month || !year) return res.status(400).json({ message: "month and year required" });
 
-      let clientIds: number[] = [];
-      if (firmClientIdParam) {
-        clientIds = [firmClientIdParam];
-      } else if (companyId) {
-        const cls = await db.select({ id: firmClients.id }).from(firmClients).where(eq(firmClients.companyId, companyId));
-        clientIds = cls.map(c => c.id);
-      }
-      if (clientIds.length === 0) return res.json([]);
+      const lineScope = await resolveClientDocLineScope(companyId, firmClientIdParam, officeSelfOnly);
+      let clientIds = lineScope.officeSelfOnly ? [] : lineScope.firmClientIds;
 
       if (source === "line") {
+        const lineScopeWhere = lineDocumentsScopeWhere(user.tenantId, lineScope);
+        if (!lineScopeWhere) return res.json([]);
         const docs = await db.select().from(lineDocuments)
           .where(and(
-            eq(lineDocuments.tenantId, user.tenantId),
-            inArray(lineDocuments.firmClientId, clientIds),
+            lineScopeWhere,
             sql`EXTRACT(MONTH FROM ${lineDocuments.createdAt}) = ${month}`,
             sql`EXTRACT(YEAR FROM ${lineDocuments.createdAt}) = ${year}`,
           ))
@@ -2874,6 +2937,8 @@ export function registerEtaxHubRoutes(app: Express) {
           objectPath: d.storageUrl,
         })));
       }
+
+      if (clientIds.length === 0) return res.json([]);
 
       const categoryFilter = source === "staff"
         ? eq(clientUploadFiles.category, "พนักงานอัปโหลด")

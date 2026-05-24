@@ -11,7 +11,11 @@ import multer from "multer";
 import * as XLSX from "xlsx";
 import path from "path";
 import { z } from "zod";
-import { getChartOfAccounts } from "@shared/chart-of-accounts";
+import {
+  ensureFirmClientFromContact,
+  findFirmClientByContactId,
+  syncContactToFirmClient,
+} from "../firm-contact-sync";
 import { parse as csvParse } from "csv-parse/sync";
 
 export function registerContactsRoutes(app: Express) {
@@ -65,7 +69,8 @@ app.get("/api/contacts/check-duplicates", requireAuth, requireModule("contacts")
 app.post("/api/contacts", requireAuth, requireModule("contacts"), async (req, res) => {
   try {
     if (!req.body.code) {
-      req.body.code = await storage.getNextContactCode(req.body.companyId);
+      const contactType = req.body.type === "vendor" || req.body.type === "both" ? req.body.type : "customer";
+      req.body.code = await storage.getNextContactCode(req.body.companyId, contactType);
     }
     const parsed = insertContactSchema.parse(req.body);
     const codeExists = await storage.findDuplicateContacts(parsed.companyId, { code: parsed.code });
@@ -81,71 +86,32 @@ app.post("/api/contacts", requireAuth, requireModule("contacts"), async (req, re
     const created = await storage.createContact(parsed);
     logActivity({ companyId: created.companyId || 0, userId: (req.user as any)?.id, userName: (req.user as any)?.username, action: "create", entityType: "contact", entityId: String(created.id), entityName: created.name || created.companyName || "" }).catch(() => {});
 
-    // Auto-create Firm Client if user is accounting_firm tenant and adding to primary company
     let autoCreatedFirmClient: any = null;
+    let linkedFirmClient: any = null;
     try {
       const currentUser = req.user as any;
-      if (currentUser.tenantId && (parsed.type === "customer" || !parsed.type)) {
-        const [tenant] = await db.select().from(tenants).where(eq(tenants.id, currentUser.tenantId)).limit(1);
-        if (tenant && tenant.tenantType === "accounting_firm") {
-          const [primaryComp] = await db.select({ id: companies.id }).from(companies)
-            .where(and(eq(companies.tenantId, currentUser.tenantId), eq(companies.isPrimary, true))).limit(1);
-          if (primaryComp && parsed.companyId === primaryComp.id) {
-            const contactName = created.name || created.companyName || "";
-            const existingFc = await db.select({ id: firmClients.id }).from(firmClients)
-              .innerJoin(companies, eq(firmClients.companyId, companies.id))
-              .where(and(eq(companies.tenantId, currentUser.tenantId), ilike(firmClients.name, contactName)))
-              .limit(1);
-            if (existingFc.length === 0) {
-              const template = "standard";
-              const businessType = "mixed";
-              const [newCompany] = await db.insert(companies).values({
-                name: contactName,
-                nameEn: created.nameEn || null,
-                nameZh: created.nameZh || null,
-                taxId: created.taxId || null,
-                address: created.address || null,
-                addressEn: created.addressEn || null,
-                addressZh: created.addressZh || null,
-                phone: created.phone || null,
-                active: true,
-                businessType,
-                tenantId: currentUser.tenantId,
-              }).returning();
-              const [fc] = await db.insert(firmClients).values({
-                companyId: newCompany.id,
-                name: contactName,
-                nameEn: created.nameEn || null,
-                nameZh: created.nameZh || null,
-                taxId: created.taxId || null,
-                branch: created.branch || "สำนักงานใหญ่",
-                address: created.address || null,
-                addressEn: created.addressEn || null,
-                addressZh: created.addressZh || null,
-                phone: created.phone || null,
-                email: created.email || null,
-                contactPerson: created.contactPerson || null,
-                contactId: created.id,
-                status: "active",
-              }).returning();
-              const templateAccounts = getChartOfAccounts(template);
-              if (templateAccounts.length > 0) {
-                await db.insert(accounts).values(templateAccounts.map(acc => ({
-                  companyId: newCompany.id, code: acc.code, name: acc.name, nameTh: acc.nameTh,
-                  nameZh: acc.nameZh, type: acc.type, parentCode: acc.parentCode, isHeader: acc.isHeader,
-                })));
-              }
-              await storage.seedDefaultFormulas(newCompany.id, businessType);
-              autoCreatedFirmClient = fc;
-            }
-          }
+      if (currentUser.tenantId) {
+        const result = await ensureFirmClientFromContact(currentUser.tenantId, created, currentUser.id);
+        if (result) {
+          if (result.created) autoCreatedFirmClient = result.firmClient;
+          else if (result.linked) linkedFirmClient = result.firmClient;
+          else linkedFirmClient = result.firmClient;
         }
       }
     } catch (e: any) {
       console.log("[auto-firm-client]", e.message);
     }
 
-    res.status(201).json({ ...created, autoCreatedFirmClient });
+    res.status(201).json({
+      ...created,
+      autoCreatedFirmClient,
+      linkedFirmClient,
+      firmClientSync: autoCreatedFirmClient
+        ? "created"
+        : linkedFirmClient
+          ? "linked"
+          : null,
+    });
   } catch (err: any) {
     if (err instanceof z.ZodError) return res.status(400).json({ message: err.errors[0].message });
     res.status(400).json({ message: err.message });
@@ -173,7 +139,26 @@ app.patch("/api/contacts/:id", requireAuth, requireModule("contacts"), async (re
     const updated = await storage.updateContact(id, req.body);
     if (!updated) return res.status(404).json({ message: "ไม่พบคู่ค้า" });
     logActivity({ companyId: updated.companyId || 0, userId: (req.user as any)?.id, userName: (req.user as any)?.username, action: "update", entityType: "contact", entityId: String(id), entityName: updated.name || updated.companyName || "" }).catch(() => {});
-    res.json(updated);
+
+    const currentUser = req.user as any;
+    let firmClientSync: string | null = null;
+    try {
+      let fc = await findFirmClientByContactId(id);
+      if (fc) {
+        await syncContactToFirmClient(fc.id, { ...updated, ...req.body });
+        firmClientSync = "updated";
+      } else if (currentUser.tenantId) {
+        const result = await ensureFirmClientFromContact(currentUser.tenantId, updated, currentUser.id);
+        if (result) {
+          firmClientSync = result.created ? "created" : "linked";
+          fc = result.firmClient;
+        }
+      }
+    } catch (e: any) {
+      console.log("[contact-firm-sync]", e.message);
+    }
+
+    res.json({ ...updated, firmClientSync });
   } catch (err: any) {
     res.status(400).json({ message: err.message });
   }
@@ -387,7 +372,15 @@ app.get("/api/contacts/settings", requireAuth, requireModule("contacts"), async 
     const companyId = Number(req.query.companyId);
     if (!companyId) return res.status(400).json({ message: "กรุณาระบุ companyId" });
     const settings = await storage.getContactSettings(companyId);
-    res.json(settings || { autoCode: true, codePrefix: "C", codeDigits: 4, defaultType: "customer", defaultCreditDays: 30 });
+    res.json(settings || {
+      autoCode: true,
+      codePrefix: "C",
+      vendorCodePrefix: "V",
+      bothCodePrefix: "B",
+      codeDigits: 4,
+      defaultType: "customer",
+      defaultCreditDays: 30,
+    });
   } catch (err: any) {
     res.status(500).json({ message: err.message });
   }
@@ -399,6 +392,8 @@ app.put("/api/contacts/settings", requireAuth, requireModule("contacts"), async 
       companyId: z.number().int().positive(),
       autoCode: z.boolean().optional(),
       codePrefix: z.string().max(10).optional(),
+      vendorCodePrefix: z.string().max(10).optional(),
+      bothCodePrefix: z.string().max(10).optional(),
       codeDigits: z.number().int().min(2).max(8).optional(),
       defaultType: z.enum(["customer", "vendor", "both"]).optional(),
       defaultCreditDays: z.number().int().min(0).max(365).optional(),
@@ -415,7 +410,9 @@ app.get("/api/contacts/next-code", requireAuth, requireModule("contacts"), async
   try {
     const companyId = Number(req.query.companyId);
     if (!companyId) return res.status(400).json({ message: "กรุณาระบุ companyId" });
-    const code = await storage.getNextContactCode(companyId);
+    const typeRaw = String(req.query.type || "customer");
+    const contactType = typeRaw === "vendor" || typeRaw === "both" ? typeRaw : "customer";
+    const code = await storage.getNextContactCode(companyId, contactType);
     res.json({ code });
   } catch (err: any) {
     res.status(500).json({ message: err.message });

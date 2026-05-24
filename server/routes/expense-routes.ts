@@ -503,7 +503,7 @@ export function registerExpenseRoutes(app: Express) {
               or(eq(contacts.type, "vendor"), eq(contacts.type, "both"))
             )).limit(1);
           if (!existingContact) {
-            const nextCode = await storage.getNextContactCode(companyId);
+            const nextCode = await storage.getNextContactCode(companyId, "vendor");
             const [newContact] = await db.insert(contacts).values({
               companyId,
               code: nextCode,

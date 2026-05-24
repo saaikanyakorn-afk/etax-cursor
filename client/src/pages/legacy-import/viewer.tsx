@@ -313,7 +313,7 @@ function InvoicePreview({
             </div>
             <div className="text-right">
               <div className="text-base font-bold text-indigo-700 border-2 border-indigo-200 rounded-lg px-4 py-2">{config?.label || "เอกสาร"}</div>
-              <div className="text-[10px] text-slate-400 mt-1">ข้อมูลจาก TRCloud Archive</div>
+              <div className="text-[10px] text-slate-400 mt-1">ข้อมูลจากคลังข้อมูลเดิม</div>
             </div>
           </div>
         </div>
@@ -788,8 +788,8 @@ export default function LegacyViewerPage() {
         {!zipInfo && (
           <>
             <div>
-              <h1 className="text-2xl font-bold text-slate-800" data-testid="text-viewer-title">TRCloud Archive Viewer</h1>
-              <p className="text-sm text-slate-500 mt-1">เปิดไฟล์ ZIP → ใช้งานเหมือนโปรแกรมบัญชี TRCloud → ค้นหา / ดูเอกสาร / พิมพ์</p>
+              <h1 className="text-2xl font-bold text-slate-800" data-testid="text-viewer-title">เปิดคลังข้อมูลเดิม (ZIP)</h1>
+              <p className="text-sm text-slate-500 mt-1">เปิดไฟล์ ZIP ที่สร้างจาก CSV → ค้นหา / ดูเอกสาร / พิมพ์ (อ่านอย่างเดียว)</p>
             </div>
             <Card>
               <CardContent className="pt-6">
@@ -807,7 +807,7 @@ export default function LegacyViewerPage() {
                     <>
                       <FolderArchive className="h-14 w-14 mx-auto text-slate-400 mb-3" />
                       <p className="text-base font-medium text-slate-600">คลิกเพื่อเลือกไฟล์ ZIP</p>
-                      <p className="text-sm text-slate-400 mt-1">เลือกไฟล์ ZIP ที่สร้างไว้ → เปิดใช้งานเหมือน TRCloud เลย</p>
+                      <p className="text-sm text-slate-400 mt-1">เลือกไฟล์ ZIP ที่สร้างจากขั้นตอนนำเข้า CSV</p>
                     </>
                   )}
                   <input
@@ -830,8 +830,8 @@ export default function LegacyViewerPage() {
               <div className="p-4 border-b border-slate-700">
                 <div className="flex items-center justify-between">
                   <div className="min-w-0">
-                    <div className="text-sm font-bold truncate" data-testid="text-zip-company-name">{zipInfo.companyName || "TRCloud Archive"}</div>
-                    <div className="text-[10px] text-slate-400 mt-0.5">ID: {zipInfo.companyId} • TRCloud</div>
+                    <div className="text-sm font-bold truncate" data-testid="text-zip-company-name">{zipInfo.companyName || "คลังข้อมูลเดิม"}</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">ID: {zipInfo.companyId} • Legacy Archive</div>
                   </div>
                   <button onClick={handleClear} className="text-slate-400 hover:text-red-400 shrink-0 ml-2" title="ปิด ZIP">
                     <X className="h-4 w-4" />
@@ -905,7 +905,7 @@ export default function LegacyViewerPage() {
                     <Landmark className="h-16 w-16 mx-auto mb-4 text-slate-300" />
                     <p className="text-lg font-medium text-slate-500">เลือกเมนูจากด้านซ้ายเพื่อดูข้อมูล</p>
                     <p className="text-sm mt-2 max-w-md mx-auto">
-                      ใช้งานเหมือน TRCloud — กดเมนู เช่น ใบเสนอราคา, ใบแจ้งหนี้
+                      เลือกเมนูด้านซ้าย เช่น ใบเสนอราคา, ใบแจ้งหนี้
                       <br />กดที่รายการเพื่อดูรายละเอียดและสั่งพิมพ์
                     </p>
                   </div>

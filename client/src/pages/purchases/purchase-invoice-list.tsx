@@ -38,6 +38,7 @@ import { toLocalDateStr } from "@/lib/utils";
 import ListExportButton from "@/components/list-export-button";
 import { useBulkDelete } from "@/hooks/use-bulk-delete";
 import { BulkDeleteButton, BulkDeleteConfirmDialog, SelectAllCheckbox, RowCheckbox } from "@/components/bulk-delete-bar";
+import SendEmailDialog from "@/components/send-email-dialog";
 
 const exportColumns = [
   { header: "วันที่", key: "apDate", width: 14 },
@@ -95,6 +96,7 @@ export default function PurchaseInvoiceList() {
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [lineDialog, setLineDialog] = useState<{ open: boolean; url: string; docNo: string; customerName: string }>({ open: false, url: "", docNo: "", customerName: "" });
+  const [emailDialog, setEmailDialog] = useState<{ open: boolean; id: number; email: string; docNo: string; vendorName: string } | null>(null);
   const [journalDoc, setJournalDoc] = useState<{ open: boolean; id: number } | null>(null);
   const [relatedInline, setRelatedInline] = useState<{ open: boolean; id: number } | null>(null);
 
@@ -170,8 +172,8 @@ export default function PurchaseInvoiceList() {
   function getPaymentStatus(ap: any): string {
     const total = parseFloat(String(ap.totalAmount || 0));
     const paidAmount = parseFloat(String(ap.paidAmount || 0));
-    if (total > 0 && paidAmount > total) return "overpaid";
     if (ap.paymentStatus === "paid" || ap.status === "paid") return "paid";
+    if (total > 0 && paidAmount > total) return "overpaid";
     const isOverdue = ap.dueDate && new Date(ap.dueDate) < new Date(new Date().toDateString());
     if (ap.paymentStatus === "partial" || ap.status === "partially_paid") return isOverdue ? "partial_overdue" : "partial";
     if (ap.paymentStatus === "unpaid" || ap.paymentStatus === "new" || !ap.paymentStatus) return isOverdue ? "overdue" : "unpaid";
@@ -393,24 +395,36 @@ export default function PurchaseInvoiceList() {
                               )}
                             </div>
                           </TableCell>
-                          <TableCell>
-                            <select
-                              data-testid={`select-approval-${ap.id}`}
-                              value={ap.status}
-                              onChange={e => statusMutation.mutate({ id: ap.id, status: e.target.value })}
-                              className="h-7 text-xs border border-slate-300 rounded px-1.5 bg-white w-full cursor-pointer focus:outline-none focus:ring-1"
-                              style={{ '--tw-ring-color': 'var(--theme-primary)' } as React.CSSProperties}
-                            >
-                              {Object.entries(STATUS_MAP).map(([key, val]) => (
-                                <option key={key} value={key}>{val.label}</option>
-                              ))}
-                            </select>
+                          <TableCell className="text-center">
+                            {ap.status === "pending_approval" && (
+                              <select
+                                data-testid={`select-approval-${ap.id}`}
+                                value={ap.status}
+                                onChange={e => statusMutation.mutate({ id: ap.id, status: e.target.value })}
+                                className="h-7 text-xs border border-amber-300 rounded px-1 bg-amber-50 text-amber-700 w-full cursor-pointer focus:outline-none"
+                              >
+                                <option value="pending_approval">รออนุมัติ</option>
+                                <option value="approved">อนุมัติ</option>
+                                <option value="rejected">ปฏิเสธ</option>
+                              </select>
+                            )}
                           </TableCell>
                           <TableCell>
-                            <Badge data-testid={`badge-payment-${ap.id}`} className={`${ps.color} border text-xs py-0.5 px-2.5 font-normal h-6`}>
-                              <CreditCard className="h-3 w-3 mr-1" />
-                              {ps.label}
-                            </Badge>
+                            {paymentStatus === "paid" ? (
+                              <Badge data-testid={`badge-payment-${ap.id}`} className={`${ps.color} border text-xs py-0.5 px-2.5 font-normal h-6`}>
+                                <CreditCard className="h-3 w-3 mr-1" />
+                                {ps.label}
+                              </Badge>
+                            ) : (
+                              <button
+                                data-testid={`button-pay-${ap.id}`}
+                                onClick={() => navigate(`/finance/ap-billing?apId=${ap.id}`)}
+                                className={`${ps.color} border text-xs py-0.5 px-2.5 font-normal h-6 rounded-full inline-flex items-center cursor-pointer hover:opacity-80 transition-opacity`}
+                              >
+                                <CreditCard className="h-3 w-3 mr-1" />
+                                {ps.label}
+                              </button>
+                            )}
                           </TableCell>
                           <TableCell className="text-right tabular-nums">
                             <div className="text-sm font-normal">{fmt(ap.totalAmount)}</div>
@@ -458,22 +472,7 @@ export default function PurchaseInvoiceList() {
                                 }} className="flex gap-2 text-green-600">
                                   <MessageSquare className="h-3.5 w-3.5" /> ส่งผ่าน LINE
                                 </DropdownMenuItem>
-                                <DropdownMenuItem onClick={async () => {
-                                  if (!ap.contactEmail) {
-                                    toast({ title: "ไม่มีอีเมลผู้ขาย", variant: "destructive" });
-                                    return;
-                                  }
-                                  try {
-                                    const res = await apiRequest("POST", `/api/documents/purchase_invoice/${ap.id}/send-email`, {
-                                      recipientEmail: ap.contactEmail,
-                                      recipientName: ap.vendorName,
-                                    });
-                                    const data = await res.json();
-                                    toast({ title: data.success !== false ? "ส่งอีเมลสำเร็จ" : "ส่งไม่สำเร็จ", description: data.message, variant: data.success !== false ? ("success" as any) : "destructive" });
-                                  } catch (err: any) {
-                                    toast({ title: "เกิดข้อผิดพลาด", description: err.message, variant: "destructive" });
-                                  }
-                                }} className="flex gap-2" style={{ color: 'var(--theme-primary)' }}>
+                                <DropdownMenuItem onClick={() => setEmailDialog({ open: true, id: ap.id, email: ap.contactEmail || "", docNo: ap.apNo || "", vendorName: ap.vendorName || "" })} className="flex gap-2" style={{ color: 'var(--theme-primary)' }}>
                                   <MailCheck className="h-3.5 w-3.5" /> ส่งอีเมล
                                 </DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => handleClone(ap.id)} className="flex gap-2">
@@ -485,9 +484,9 @@ export default function PurchaseInvoiceList() {
                                     <CheckCircle2 className="h-3.5 w-3.5" /> อนุมัติ
                                   </DropdownMenuItem>
                                 )}
-                                {ap.status === "approved" && (
-                                  <DropdownMenuItem onClick={() => statusMutation.mutate({ id: ap.id, status: "paid" })} className="flex gap-2 text-emerald-600">
-                                    <CheckCircle2 className="h-3.5 w-3.5" /> ชำระแล้ว
+                                {ap.status === "approved" && paymentStatus !== "paid" && (
+                                  <DropdownMenuItem onClick={() => navigate(`/finance/ap-billing?apId=${ap.id}`)} className="flex gap-2 text-emerald-600">
+                                    <CreditCard className="h-3.5 w-3.5" /> ชำระเงิน
                                   </DropdownMenuItem>
                                 )}
                                 {ap.status !== "cancelled" && ap.status !== "paid" && (
@@ -557,6 +556,21 @@ export default function PurchaseInvoiceList() {
       )}
       {relatedInline && (
         <RelatedDocsDialog open={relatedInline.open} onOpenChange={(open) => { if (!open) setRelatedInline(null); }} docType="purchase-invoice" docId={relatedInline.id} />
+      )}
+      {emailDialog && (
+        <SendEmailDialog
+          open={emailDialog.open}
+          onOpenChange={(open) => { if (!open) setEmailDialog(null); }}
+          defaultEmail={emailDialog.email}
+          docLabel="ใบแจ้งหนี้ซื้อ"
+          docNo={emailDialog.docNo}
+          onConfirm={async (email) => {
+            const res = await apiRequest("POST", `/api/documents/purchase_invoice/${emailDialog.id}/send-email`, { recipientEmail: email, recipientName: emailDialog.vendorName });
+            const data = await res.json();
+            toast({ title: data.success !== false ? "ส่งอีเมลสำเร็จ" : "ส่งไม่สำเร็จ", description: data.message, variant: data.success !== false ? ("success" as any) : "destructive" });
+            if (data.success !== false) setEmailDialog(null);
+          }}
+        />
       )}
     </Layout>
   );

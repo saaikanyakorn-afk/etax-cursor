@@ -97,7 +97,6 @@ export const NAV_ITEMS = [
     label: "การขาย & รายได้", 
     href: "/sales",
     children: [
-      { label: "Sales Pipeline", href: "/sales/pipeline" },
       { label: "ใบเสนอราคา [QO]", href: "/sales/quote" },
       { label: "ใบสั่งขาย [SO]", href: "/sales/order" },
       { label: "ใบแจ้งหนี้ [IV]", href: "/sales/invoice" },
@@ -320,6 +319,7 @@ export const NAV_ITEMS = [
     label: "Tax Tools", 
     href: "/tax-tools",
     children: [
+      { label: "ศูนย์ย้ายข้อมูล / แปลง Excel", href: "/tax-tools/data-migration" },
       { label: "นำเข้า 50 ทวิ / ภงด.1ก", href: "/tax-tools/wht-import" },
       { label: "สร้างงบการเงิน (นำเข้า Excel)", href: "/tax-tools/financial-statements" },
       { label: "ดึงใบเสร็จราชการ", href: "/tax-tools/gov-receipt" },

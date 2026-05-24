@@ -708,9 +708,9 @@ export default function DebitNoteForm() {
                       <td className="px-1 pt-1.5">
                         <textarea
                           data-testid={`input-product-name-${idx}`}
-                          className="w-full min-w-0 text-xs border border-dashed rounded px-2 py-1.5 resize-y min-h-[28px] focus:outline-none focus:ring-1 focus:ring-orange-400 bg-transparent"
-                          rows={1}
-                          placeholder="ชื่อสินค้า/บริการ"
+                          className="w-full min-w-0 text-xs border border-dashed rounded px-2 py-1.5 resize-y min-h-[32px] focus:outline-none focus:ring-1 focus:ring-orange-400 bg-transparent"
+                          rows={2}
+                          placeholder="พิมพ์ชื่อสินค้า/บริการ"
                           value={item.productName}
                           onChange={e => updateItem(idx, "productName", e.target.value)}
                         />

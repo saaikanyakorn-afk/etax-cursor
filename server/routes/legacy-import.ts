@@ -712,7 +712,7 @@ export function registerLegacyImportRoutes(app: Express) {
 
       const manifest = {
         version: "1.0",
-        source: "TRCloud",
+        source: "legacy_archive",
         exportedAt: new Date().toISOString(),
         companyId,
         companyName,
@@ -727,7 +727,7 @@ export function registerLegacyImportRoutes(app: Express) {
       };
 
       res.setHeader("Content-Type", "application/zip");
-      res.setHeader("Content-Disposition", `attachment; filename="TRCloud_${companyId}.zip"`);
+      res.setHeader("Content-Disposition", `attachment; filename="legacy_archive_${companyId}.zip"`);
 
       const archive = archiver("zip", { zlib: { level: 6 } });
       archive.pipe(res);

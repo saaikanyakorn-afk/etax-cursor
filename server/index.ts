@@ -452,6 +452,8 @@ async function ensureCriticalColumns() {
     { table: "bid_comparisons", column: "seller_branch_id", ddl: "ALTER TABLE bid_comparisons ADD COLUMN IF NOT EXISTS seller_branch_id TEXT" },
     { table: "payroll_records", column: "commission_amount", ddl: "ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS commission_amount DECIMAL(12,2) DEFAULT '0'" },
     { table: "users", column: "allowed_company_ids", ddl: "ALTER TABLE users ADD COLUMN IF NOT EXISTS allowed_company_ids INTEGER[]" },
+    { table: "contact_settings", column: "vendor_code_prefix", ddl: "ALTER TABLE contact_settings ADD COLUMN IF NOT EXISTS vendor_code_prefix TEXT NOT NULL DEFAULT 'V'" },
+    { table: "contact_settings", column: "both_code_prefix", ddl: "ALTER TABLE contact_settings ADD COLUMN IF NOT EXISTS both_code_prefix TEXT NOT NULL DEFAULT 'B'" },
   ];
   let fixed = 0;
   for (const c of checks) {
@@ -1082,6 +1084,8 @@ async function runMigrationsInBackground() {
       await db.execute(sql.raw(`ALTER TABLE ecommerce_orders ADD COLUMN IF NOT EXISTS warehouse_id INTEGER`));
       await db.execute(sql.raw(`ALTER TABLE manufacturing_orders ADD COLUMN IF NOT EXISTS source_warehouse_id INTEGER`));
       await db.execute(sql.raw(`ALTER TABLE manufacturing_orders ADD COLUMN IF NOT EXISTS target_warehouse_id INTEGER`));
+      await db.execute(sql.raw(`ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS warehouse_id INTEGER`));
+      await db.execute(sql.raw(`CREATE INDEX IF NOT EXISTS idx_stock_movements_warehouse ON stock_movements (company_id, product_id, warehouse_id)`));
       await db.execute(sql.raw(`ALTER TABLE general_settings ADD COLUMN IF NOT EXISTS inventory_triggers JSONB DEFAULT '{}'`));
       log("[migration] warehouse inventory columns ensured");
     } catch (e: any) { console.warn("[migration] warehouse columns skip:", e.message?.slice(0, 100)); }

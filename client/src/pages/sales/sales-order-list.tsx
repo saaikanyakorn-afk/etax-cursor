@@ -16,10 +16,11 @@ import {
   CheckCircle2, Clock, AlertCircle, MoreHorizontal,
   Copy, Link2, MessageSquare, Printer, Minus,
   BookOpen, ExternalLink, CreditCard, DollarSign,
-  XCircle, Send, Phone, Mail,
-  Calendar as CalendarIcon, Paperclip, FileDown
+  XCircle, Send, Phone, Mail, MailCheck,
+  Calendar as CalendarIcon, Paperclip, FileDown, Upload
 } from "lucide-react";
 import LineSendDialog from "@/components/line-send-dialog";
+import SendEmailDialog from "@/components/send-email-dialog";
 import JournalViewDialog from "@/components/journal-view-dialog";
 import RelatedDocsDialog from "@/components/related-docs-dialog";
 import { parseAttachedUrl } from "@/components/multi-file-attachment";
@@ -84,7 +85,7 @@ export default function SalesOrderList() {
 
   const [searchText, setSearchText] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("search") || "";
+    return params.get("search") || params.get("orderNo") || "";
   });
   const [expandedRows, setExpandedRows] = useState<Set<number>>(new Set());
   const [relatedDoc, setRelatedDoc] = useState<{ open: boolean; id: number; docNo: string } | null>(null);
@@ -93,6 +94,7 @@ export default function SalesOrderList() {
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterBranch, setFilterBranch] = useState("all");
   const [lineDialog, setLineDialog] = useState<{ open: boolean; url: string; docNo: string; customerName: string }>({ open: false, url: "", docNo: "", customerName: "" });
+  const [emailDialog, setEmailDialog] = useState<{ open: boolean; id: number; email: string; docNo: string; customerName: string } | null>(null);
   const [relatedDialog, setRelatedDialog] = useState<{ open: boolean; id: number }>({ open: false, id: 0 });
   const now = new Date();
   const yearStart = `${now.getFullYear()}-01-01`;
@@ -179,8 +181,8 @@ export default function SalesOrderList() {
   function getPaymentStatus(order: any): string {
     const total = parseFloat(String(order.totalAmount || 0));
     const paidAmount = parseFloat(String(order.paidAmount || 0));
-    if (total > 0 && paidAmount > total) return "overpaid";
     if (order.paymentStatus === "paid" || order.status === "paid") return "paid";
+    if (total > 0 && paidAmount > total) return "overpaid";
     const isOverdue = order.dueDate && new Date(order.dueDate) < new Date(new Date().toDateString());
     if (order.paymentStatus === "partial" || order.status === "partially_paid") return isOverdue ? "partial_overdue" : "partial";
     return isOverdue ? "overdue" : "unpaid";
@@ -223,6 +225,9 @@ export default function SalesOrderList() {
               <div className="flex items-center gap-2">
                 <BulkDeleteButton count={bulk.selectedIds.size} isPending={bulk.isPending} onClick={() => bulk.setShowConfirm(true)} />
                 <ListExportButton data={filtered} columns={exportColumns} fileName="ใบสั่งขาย" />
+                <Button data-testid="button-import" variant="outline" onClick={() => navigate("/sales/order/import")} className="h-9 text-sm px-4 border-[#05b187] text-[#05b187]">
+                  <Upload className="h-3.5 w-3.5 mr-1" /> นำเข้า Excel
+                </Button>
                 <Button data-testid="button-create-order" onClick={() => navigate("/sales/order/new")} className="h-9 text-sm px-4">
                   <Plus className="h-3.5 w-3.5 mr-1" /> สร้างใบสั่งขาย
                 </Button>
@@ -461,6 +466,9 @@ export default function SalesOrderList() {
                                 }} className="flex gap-2 text-green-600">
                                   <MessageSquare className="h-3.5 w-3.5" /> ส่งผ่าน LINE
                                 </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => setEmailDialog({ open: true, id: order.id, email: order.contactEmail || "", docNo: order.orderNo, customerName: order.customerName || "" })} className="flex gap-2" style={{ color: "var(--theme-primary)" }}>
+                                  <MailCheck className="h-3.5 w-3.5" /> ส่งอีเมล
+                                </DropdownMenuItem>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem data-testid={`button-journal-${order.id}`} className="text-sm gap-2" onClick={async () => {
                                   const res = await fetch(`/api/journal-entries/by-source/sales_order/${order.id}`, { credentials: 'include' });
@@ -578,6 +586,21 @@ export default function SalesOrderList() {
         <AttachmentViewDialog open={attachDoc.open} onOpenChange={(open) => { if (!open) setAttachDoc(null); }} attachedUrl={attachDoc.attachedUrl} docNo={attachDoc.docNo} />
       )}
       <BulkDeleteConfirmDialog open={bulk.showConfirm} onOpenChange={bulk.setShowConfirm} count={bulk.selectedIds.size} docLabel="ใบสั่งขาย" onConfirm={bulk.confirmDelete} />
+      {emailDialog && (
+        <SendEmailDialog
+          open={emailDialog.open}
+          onOpenChange={(open) => { if (!open) setEmailDialog(null); }}
+          defaultEmail={emailDialog.email}
+          docLabel="ใบสั่งขาย"
+          docNo={emailDialog.docNo}
+          onConfirm={async (email) => {
+            const res = await apiRequest("POST", `/api/documents/sales_order/${emailDialog.id}/send-email`, { recipientEmail: email, recipientName: emailDialog.customerName });
+            const data = await res.json();
+            toast({ title: data.success !== false ? "ส่งอีเมลสำเร็จ" : "ส่งไม่สำเร็จ", description: data.message, variant: data.success !== false ? ("success" as any) : "destructive" });
+            if (data.success !== false) setEmailDialog(null);
+          }}
+        />
+      )}
     </Layout>
   );
 }

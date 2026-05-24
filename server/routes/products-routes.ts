@@ -4,7 +4,13 @@ import { storage } from "../storage";
 import { eq, desc, asc, and, or, ilike, inArray, count, sum , sql } from "drizzle-orm";
 import { products, productBundles, documentImportBatches, stockMovements, promotions, companies, productLots, goodsRequisitions, goodsRequisitionItems, journalEntries, journalLines, stockTransfers, stockTransferItems, warehouses, warehouseStockLevels, branches, insertProductSchema } from "@shared/schema";
 import { requireAuth, requireModule, requireAnyModule, checkDocOwnership } from "../route-middleware";
-import { runProductSplitMigration } from "@shared/schema-extra";
+import {
+  runProductSplitMigration,
+  runMaterialIssueMigration,
+  runProductionFinishMigration,
+  runNcrMigration,
+  runWarehouseColumnsForMfgMigration,
+} from "@shared/schema-extra";
 import { getNextJournalEntryNo, logActivity, deleteStockMovementsForDoc, deductStockBundleAware, upsertWarehouseStockLevel, getInventoryTriggers } from "../route-helpers";
 import { parsePagination, paginatedResponse } from "./pagination";
 import * as XLSX from "xlsx";
@@ -27,6 +33,16 @@ export function registerProductsRoutes(app: Express) {
   runProductSplitMigration(db).catch((err: any) => {
     console.error("[migration] ❌ runProductSplitMigration failed — server continues but product split tables may be incomplete:", err.message);
   });
+  for (const [label, fn] of [
+    ["runMaterialIssueMigration", runMaterialIssueMigration],
+    ["runProductionFinishMigration", runProductionFinishMigration],
+    ["runNcrMigration", runNcrMigration],
+    ["runWarehouseColumnsForMfgMigration", runWarehouseColumnsForMfgMigration],
+  ] as const) {
+    fn(db).catch((err: any) => {
+      console.error(`[migration] ❌ ${label} failed:`, err.message);
+    });
+  }
 
 // ==================== Product Categories ====================
 app.get("/api/product-categories", requireAuth, async (req, res) => {
@@ -1599,8 +1615,12 @@ app.get("/api/inventory-reports/stock-card", requireAuth, requireAnyModule("inve
     const method = (req.query.method as string) || company?.inventoryCostingMethod || "moving_average";
     const startDate = req.query.startDate as string | undefined;
     const endDate = req.query.endDate as string | undefined;
+    const warehouseIdRaw = req.query.warehouseId as string | undefined;
+    const warehouseId = warehouseIdRaw && warehouseIdRaw !== "all"
+      ? Number(warehouseIdRaw)
+      : undefined;
     const { getStockCardWithCost } = await import("../inventory-costing");
-    const result = await getStockCardWithCost(companyId, productId, method as any, startDate, endDate);
+    const result = await getStockCardWithCost(companyId, productId, method as any, startDate, endDate, warehouseId);
     res.json({ method, movements: result.movements, balanceBF: result.balanceBF });
   } catch (err: any) { res.status(400).json({ message: err.message }); }
 });
@@ -2527,5 +2547,596 @@ app.get("/api/inventory/warehouse-stock/:warehouseId", requireAuth, requireModul
     res.json(stockMap);
   } catch (err: any) { res.status(400).json({ message: err.message }); }
 });
+
+// ==================== Material Issues ====================
+async function getNextMaterialIssueNo(companyId: number): Promise<string> {
+  // Use MAX on the numeric suffix (not COUNT) so that deleted drafts never cause duplicate numbers.
+  // Pattern: MI-YYYY-NNNNN  ΓåÆ extract numeric suffix via SPLIT_PART and cast to INTEGER.
+  const year = new Date().getFullYear();
+  const rows = await db.execute(sql.raw(
+    `SELECT COALESCE(MAX(CAST(NULLIF(SPLIT_PART(issue_no, '-', 3), '') AS INTEGER)), 0) AS max_seq
+     FROM material_issues
+     WHERE company_id = ${companyId} AND issue_no LIKE 'MI-${year}-%'`
+  ));
+  if (!rows.rows.length) {
+    throw new Error(`[MAT-ISSUE-SEQ] MAX query α╕äα╕╖α╕Öα╕äα╣êα╕▓ 0 rows ΓÇö companyId=${companyId} ΓÇö α╣äα╕íα╣êα╕¬α╕▓α╕íα╕▓α╕úα╕ûα╕¬α╕úα╣ëα╕▓α╕çα╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣âα╕Üα╣Çα╕Üα╕┤α╕üα╣äα╕öα╣ë`);
+  }
+  const maxSeqRaw = (rows.rows[0] as any).max_seq;
+  if (maxSeqRaw === null || maxSeqRaw === undefined) {
+    throw new Error(`[MAT-ISSUE-SEQ] max_seq α╣Çα╕¢α╣çα╕Ö null/undefined ΓÇö companyId=${companyId} ΓÇö α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╕£α╕┤α╕öα╕₧α╕Ñα╕▓α╕ö`);
+  }
+  const nextSeq = Number(maxSeqRaw) + 1;
+  return `MI-${year}-${String(nextSeq).padStart(5, "0")}`;
+}
+
+app.get("/api/material-issues", requireAuth, requireAnyModule("inventory", "manufacturing"), async (req, res) => {
+  try {
+    const companyId = Number(req.query.companyId);
+    if (!companyId) return res.status(400).json({ message: "companyId required" });
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    let moIdFilter = "";
+    if (req.query.moId) {
+      const parsedMoId = Number(req.query.moId);
+      if (Number.isNaN(parsedMoId) || parsedMoId <= 0) return res.status(400).json({ message: "moId α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Öα╕òα╕▒α╕ºα╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╕íα╕▓α╕üα╕üα╕ºα╣êα╕▓ 0" });
+      moIdFilter = `AND mi.mo_id = ${parsedMoId}`;
+    }
+    const rows = await db.execute(sql.raw(`
+      SELECT mi.*, u.full_name as issued_by_name, mo.order_no as mo_no,
+        (SELECT COUNT(*) FROM material_issue_items mii WHERE mii.material_issue_id = mi.id) AS item_count
+      FROM material_issues mi
+      LEFT JOIN users u ON u.id = mi.issued_by_user_id
+      LEFT JOIN manufacturing_orders mo ON mo.id = mi.mo_id
+      WHERE mi.company_id = ${companyId} ${moIdFilter}
+      ORDER BY mi.id DESC
+    `));
+    res.json(rows.rows);
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.get("/api/material-issues/:id", requireAuth, requireAnyModule("inventory", "manufacturing"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`
+      SELECT mi.*, u.full_name as issued_by_name, mo.order_no as mo_no
+      FROM material_issues mi
+      LEFT JOIN users u ON u.id = mi.issued_by_user_id
+      LEFT JOIN manufacturing_orders mo ON mo.id = mi.mo_id
+      WHERE mi.id = ${id}
+    `));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣âα╕Üα╣Çα╕Üα╕┤α╕üα╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü" });
+    const issue = rows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(issue.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    const itemRows = await db.execute(sql.raw(
+      `SELECT * FROM material_issue_items WHERE material_issue_id = ${id} ORDER BY id`
+    ));
+    res.json({ ...issue, items: itemRows.rows });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.post("/api/material-issues", requireAuth, requireAnyModule("inventory", "manufacturing"), async (req, res) => {
+  try {
+    const { companyId: rawCompanyId, moId, issuedByUserId, notes, items, fromWarehouseId } = req.body;
+    const companyId = Number(rawCompanyId);
+    if (!companyId || isNaN(companyId)) return res.status(400).json({ message: "companyId required and must be a number" });
+    if (!items || !Array.isArray(items) || items.length === 0) return res.status(400).json({ message: "α╕òα╣ëα╕¡α╕çα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕¡α╕óα╣êα╕▓α╕çα╕Öα╣ëα╕¡α╕ó 1 α╕úα╕▓α╕óα╕üα╕▓α╕ú" });
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+
+    // ΓöÇΓöÇ Validate moId company ownership (if provided) ΓöÇΓöÇ
+    if (moId !== null && moId !== undefined) {
+      const moNum = Number(moId);
+      if (!moNum || isNaN(moNum)) throw new Error(`[MAT-ISSUE-MO] moId α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Öα╕òα╕▒α╕ºα╣Çα╕Ñα╕é ΓÇö α╕äα╣êα╕▓α╕ùα╕╡α╣êα╣äα╕öα╣ëα╕úα╕▒α╕Ü: ${moId}`);
+      const moCheck = await db.execute(sql.raw(
+        `SELECT id FROM manufacturing_orders WHERE id = ${moNum} AND company_id = ${companyId} LIMIT 1`
+      ));
+      if (!moCheck.rows.length) throw new Error(`[MAT-ISSUE-MO] moId=${moNum} α╣äα╕íα╣êα╕₧α╕Üα╕½α╕úα╕╖α╕¡α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù companyId=${companyId} ΓÇö α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç`);
+    }
+
+    // ΓöÇΓöÇ Phase 1: validate ALL items before any DB write (fail fast, no partial state) ΓöÇΓöÇ
+    type ValidatedItem = { productId: number; productName: string; lotId: number | null; lotNumber: string | null; qty: number; unit: string; lotIdSql: number | "NULL"; lotNumberSql: string; };
+    const validatedItems: ValidatedItem[] = [];
+    for (const item of items) {
+      if (!item.productId) throw new Error(`[MAT-ISSUE-ITEM] productId α╣äα╕íα╣êα╕äα╕úα╕Ü ΓÇö productName="${item.productName}"`);
+      if (!item.productName) throw new Error(`[MAT-ISSUE-ITEM] productName α╣äα╕íα╣êα╕äα╕úα╕Ü ΓÇö productId=${item.productId}`);
+      if (!item.quantity || Number(item.quantity) <= 0) throw new Error(`[MAT-ISSUE-ITEM] quantity α╕òα╣ëα╕¡α╕çα╕íα╕▓α╕üα╕üα╕ºα╣êα╕▓ 0 ΓÇö productId=${item.productId}`);
+      if (!item.unit) throw new Error(`[MAT-ISSUE-ITEM] unit α╣äα╕íα╣êα╕äα╕úα╕Ü ΓÇö productId=${item.productId}`);
+      const itemProductId = Number(item.productId);
+      // Validate product belongs to this company (prevents cross-tenant product reference)
+      const productOwner = await db.execute(sql.raw(
+        `SELECT id FROM products WHERE id = ${itemProductId} AND company_id = ${companyId} LIMIT 1`
+      ));
+      if (!productOwner.rows.length) throw new Error(`[MAT-ISSUE-ITEM] productId=${itemProductId} α╣äα╕íα╣êα╕₧α╕Üα╕½α╕úα╕╖α╕¡α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù companyId=${companyId} ΓÇö α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç`);
+      // Validate lot belongs to this product and company (security: prevent cross-product lot deduction)
+      if (item.lotId !== null && item.lotId !== undefined) {
+        const lotValidate = await db.execute(sql.raw(
+          `SELECT id FROM product_lots WHERE id = ${Number(item.lotId)} AND product_id = ${itemProductId} AND company_id = ${companyId} LIMIT 1`
+        ));
+        if (!lotValidate.rows.length) {
+          throw new Error(`[MAT-ISSUE-ITEM] lotId=${item.lotId} α╣äα╕íα╣êα╕òα╕úα╕çα╕üα╕▒α╕Ü productId=${itemProductId} α╕½α╕úα╕╖α╕¡ companyId=${companyId} ΓÇö α╕éα╣ëα╕¡α╕íα╕╣α╕Ñ QR α╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç`);
+        }
+      }
+      validatedItems.push({
+        productId: itemProductId,
+        productName: String(item.productName),
+        lotId: (item.lotId === null || item.lotId === undefined) ? null : Number(item.lotId),
+        lotNumber: (item.lotNumber === null || item.lotNumber === undefined || String(item.lotNumber).trim() === "") ? null : String(item.lotNumber),
+        qty: Number(item.quantity),
+        unit: String(item.unit),
+        lotIdSql: (item.lotId === null || item.lotId === undefined) ? "NULL" : Number(item.lotId),
+        lotNumberSql: (item.lotNumber === null || item.lotNumber === undefined || String(item.lotNumber).trim() === "") ? "NULL" : `'${String(item.lotNumber).replace(/'/g, "''")}'`,
+      });
+    }
+
+    // ΓöÇΓöÇ Validate issuedByUserId (if provided) ΓÇö must be active user allowed for this company ΓöÇΓöÇ
+    let validatedIssuedByUserId: number | null = null;
+    if (issuedByUserId !== null && issuedByUserId !== undefined) {
+      const uid = Number(issuedByUserId);
+      if (!uid || isNaN(uid)) throw new Error(`[MAT-ISSUE-EMP] issuedByUserId α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Öα╕òα╕▒α╕ºα╣Çα╕Ñα╕é ΓÇö α╕äα╣êα╕▓α╕ùα╕╡α╣êα╣äα╕öα╣ëα╕úα╕▒α╕Ü: ${issuedByUserId}`);
+      const userCheck = await db.execute(sql.raw(
+        `SELECT id, active, role, allowed_company_ids FROM users WHERE id = ${uid} AND active = true LIMIT 1`
+      ));
+      if (!userCheck.rows.length) throw new Error(`[MAT-ISSUE-EMP] α╣äα╕íα╣êα╕₧α╕Üα╕₧α╕Öα╕▒α╕üα╕çα╕▓α╕Ö userId=${uid} α╕½α╕úα╕╖α╕¡α╕Üα╕▒α╕ìα╕èα╕╡α╕ûα╕╣α╕üα╕¢α╕┤α╕öα╣âα╕èα╣ëα╕çα╕▓α╕Ö`);
+      const u = userCheck.rows[0] as any;
+      const isSuperAdmin = u.role === "superadmin";
+      const allowedCompanyIds: number[] = Array.isArray(u.allowed_company_ids) ? u.allowed_company_ids : [];
+      if (!isSuperAdmin && !allowedCompanyIds.includes(companyId)) {
+        throw new Error(`[MAT-ISSUE-EMP] userId=${uid} α╣äα╕íα╣êα╕íα╕╡α╕¬α╕┤α╕ùα╕ÿα╕┤α╣îα╣âα╕Öα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë (companyId=${companyId})`);
+      }
+      validatedIssuedByUserId = uid;
+    }
+
+    // ΓöÇΓöÇ Phase 2: all writes in a single transaction (atomic ΓÇö all or nothing) ΓöÇΓöÇ
+    const issueNo = await getNextMaterialIssueNo(companyId);
+    const moIdSql = (moId === null || moId === undefined) ? "NULL" : Number(moId);
+    const issuedByUserIdSql = validatedIssuedByUserId !== null ? validatedIssuedByUserId : "NULL";
+    const notesSql = (notes === null || notes === undefined || String(notes).trim() === "") ? "NULL" : `'${String(notes).replace(/'/g, "''")}'`;
+
+    let createdIssue: any;
+    await db.transaction(async (tx) => {
+      const fromWhSql = (fromWarehouseId !== null && fromWarehouseId !== undefined && Number(fromWarehouseId) > 0) ? Number(fromWarehouseId) : "NULL";
+      const created = await tx.execute(sql.raw(`
+        INSERT INTO material_issues (company_id, issue_no, mo_id, issued_by_user_id, from_warehouse_id, notes, status)
+        VALUES (${companyId}, '${issueNo}', ${moIdSql}, ${issuedByUserIdSql}, ${fromWhSql}, ${notesSql}, 'draft')
+        RETURNING *
+      `));
+      createdIssue = created.rows[0] as any;
+      const issueId = Number(createdIssue.id);
+      for (const vi of validatedItems) {
+        await tx.execute(sql.raw(`
+          INSERT INTO material_issue_items (material_issue_id, product_id, product_name, lot_id, lot_number, quantity, unit)
+          VALUES (${issueId}, ${vi.productId}, '${vi.productName.replace(/'/g, "''")}',
+            ${vi.lotIdSql}, ${vi.lotNumberSql}, ${vi.qty}, '${vi.unit.replace(/'/g, "''")}')
+        `));
+      }
+    });
+    res.json({ ...createdIssue, issueNo });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.post("/api/material-issues/:id/confirm", requireAuth, requireAnyModule("inventory", "manufacturing"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    // ΓöÇΓöÇ Phase 1: pre-flight reads (outside transaction) ΓöÇΓöÇ
+    const issueRows = await db.execute(sql.raw(`SELECT * FROM material_issues WHERE id = ${id}`));
+    if (!issueRows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣âα╕Üα╣Çα╕Üα╕┤α╕ü" });
+    const issue = issueRows.rows[0] as any;
+    const companyId = Number(issue.company_id);
+    const issueNo = String(issue.issue_no);
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    if (issue.status !== "draft") return res.status(400).json({ message: `α╕¬α╕ûα╕▓α╕Öα╕░ "${issue.status}" α╣äα╕íα╣êα╕¬α╕▓α╕íα╕▓α╕úα╕ûα╕óα╕╖α╕Öα╕óα╕▒α╕Öα╣äα╕öα╣ë` });
+
+    const itemRows = await db.execute(sql.raw(
+      `SELECT * FROM material_issue_items WHERE material_issue_id = ${id} ORDER BY id`
+    ));
+    const items = itemRows.rows as any[];
+    if (!items.length) return res.status(400).json({ message: "α╣âα╕Üα╣Çα╕Üα╕┤α╕üα╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü" });
+
+    // ΓöÇΓöÇ Phase 2: validate each item (pre-flight, no writes) ΓöÇΓöÇ
+    for (const item of items) {
+      const productId = Number(item.product_id);
+      const qty = Number(item.quantity);
+      if (!productId) throw new Error(`[MAT-ISSUE-CONFIRM] product_id null ΓÇö item.id=${item.id}`);
+      if (qty <= 0) throw new Error(`[MAT-ISSUE-CONFIRM] quantity=${qty} α╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç ΓÇö item.id=${item.id} productId=${productId}`);
+      // Validate product belongs to this company (cross-tenant reference guard)
+      const prodRows = await db.execute(sql.raw(`SELECT track_lots FROM products WHERE id = ${productId} AND company_id = ${companyId} LIMIT 1`));
+      if (!prodRows.rows.length) throw new Error(`[MAT-ISSUE-CONFIRM] productId=${productId} α╣äα╕íα╣êα╕₧α╕Üα╕½α╕úα╕╖α╕¡α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù companyId=${companyId} ΓÇö item.id=${item.id}`);
+      if ((prodRows.rows[0] as any).track_lots === true && !item.lot_id) {
+        throw new Error(`[MAT-ISSUE-CONFIRM] α╕¬α╕┤α╕Öα╕äα╣ëα╕▓ productId=${productId} α╕òα╣ëα╕¡α╕çα╕úα╕░α╕Üα╕╕ Lot ΓÇö item.id=${item.id} ΓÇö α╕üα╕úα╕╕α╕ôα╕▓α╣üα╕üα╣ëα╣äα╕éα╣âα╕Üα╣Çα╕Üα╕┤α╕üα╕üα╣êα╕¡α╕Öα╕óα╕╖α╕Öα╕óα╕▒α╕Ö`);
+      }
+      if (item.lot_id) {
+        const lotId = Number(item.lot_id);
+        // Validate lot belongs to this product AND company (prevents cross-product lot deduction)
+        const lotCheck = await db.execute(sql.raw(
+          `SELECT CAST(pl.quantity AS NUMERIC) AS q, pl.lot_number, p.name AS product_name
+           FROM product_lots pl
+           JOIN products p ON p.id = pl.product_id
+           WHERE pl.id = ${lotId} AND pl.product_id = ${productId} AND pl.company_id = ${companyId} LIMIT 1`
+        ));
+        if (!lotCheck.rows.length) throw new Error(`[MAT-ISSUE-CONFIRM] lotId=${lotId} α╣äα╕íα╣êα╕òα╕úα╕çα╕üα╕▒α╕Ü productId=${productId} α╕½α╕úα╕╖α╕¡ companyId=${companyId} ΓÇö α╕éα╣ëα╕¡α╕íα╕╣α╕Ñ QR α╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç`);
+        const available = Number((lotCheck.rows[0] as any).q || 0);
+        const lotNumber = String((lotCheck.rows[0] as any).lot_number || `lotId=${lotId}`);
+        const productName = String((lotCheck.rows[0] as any).product_name || `productId=${productId}`);
+        if (available < qty) throw new Error(
+          `α╕¬α╕òα╣çα╕¡α╕üα╣äα╕íα╣êα╣Çα╕₧α╕╡α╕óα╕çα╕₧α╕¡: ${productName} (Lot: ${lotNumber}) ΓÇö α╕äα╕çα╣Çα╕½α╕Ñα╕╖α╕¡ ${available} α╣üα╕òα╣êα╕òα╣ëα╕¡α╕çα╕üα╕▓α╕úα╣Çα╕Üα╕┤α╕ü ${qty} ΓÇö [TWO-LAYER][MAT-ISSUE-CONFIRM-STOCK] lotId=${lotId} item.id=${item.id}`
+        );
+      }
+    }
+
+    // ΓöÇΓöÇ Phase 3: all writes inside a single transaction ΓöÇΓöÇ
+    const createdBy = Number((req.user as any)?.id) || null;
+    const createdBySql = createdBy ? createdBy : "NULL";
+    const notesText = `α╣Çα╕Üα╕┤α╕üα╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü ${issueNo}`.replace(/'/g, "''");
+
+    await db.transaction(async (tx) => {
+      // ΓöÇΓöÇ Atomic status transition (FIRST write ΓÇö prevents race/double-confirm) ΓöÇΓöÇ
+      // If two concurrent requests both pass pre-flight, only ONE will get a row back here.
+      const locked = await tx.execute(sql.raw(
+        `UPDATE material_issues SET status = 'confirmed', issued_at = NOW() WHERE id = ${id} AND status = 'draft' RETURNING id`
+      ));
+      if (!locked.rows.length) {
+        throw new Error(`[MAT-ISSUE-CONFIRM] α╣âα╕Üα╣Çα╕Üα╕┤α╕ü id=${id} α╕ûα╕╣α╕üα╕óα╕╖α╕Öα╕óα╕▒α╕Öα╣äα╕¢α╣üα╕Ñα╣ëα╕ºα╕½α╕úα╕╖α╕¡α╕íα╕╡α╕üα╕▓α╕úα╕¢α╕úα╕░α╕íα╕ºα╕Ñα╕£α╕Ñα╕₧α╕úα╣ëα╕¡α╕íα╕üα╕▒α╕Ö ΓÇö α╕üα╕úα╕╕α╕ôα╕▓ refresh α╕½α╕Öα╣ëα╕▓`);
+      }
+
+      for (const item of items) {
+        const productId = Number(item.product_id);
+        const qty = Number(item.quantity);
+        const lotId = item.lot_id ? Number(item.lot_id) : null;
+        const lotIdSql = lotId !== null ? lotId : "NULL";
+
+        // Deduct lot quantity ΓÇö conditional WHERE quantity >= qty prevents concurrent over-deduction.
+        // Pre-flight checked sufficiency, but two concurrent confirms on the same lot need this guard.
+        if (lotId !== null) {
+          const deducted = await tx.execute(sql.raw(
+            `UPDATE product_lots SET quantity = CAST(quantity AS NUMERIC) - ${qty}
+             WHERE id = ${lotId} AND CAST(quantity AS NUMERIC) >= ${qty}
+             RETURNING id`
+          ));
+          if (!deducted.rows.length) {
+            throw new Error(`α╕¬α╕òα╣çα╕¡α╕üα╣äα╕íα╣êα╣Çα╕₧α╕╡α╕óα╕çα╕₧α╕¡α╕éα╕ôα╕░α╕óα╕╖α╕Öα╕óα╕▒α╕Ö (α╕òα╣ëα╕¡α╕çα╕üα╕▓α╕ú ${qty}) ΓÇö α╕¡α╕▓α╕êα╕íα╕╡α╕üα╕▓α╕úα╣Çα╕Üα╕┤α╕üα╕₧α╕úα╣ëα╕¡α╕íα╕üα╕▒α╕Ö α╕üα╕úα╕╕α╕ôα╕▓ refresh α╣üα╕Ñα╕░α╕Ñα╕¡α╕çα╣âα╕½α╕íα╣ê ΓÇö [TWO-LAYER][MAT-ISSUE-CONFIRM-RACE] lotId=${lotId}`);
+          }
+        }
+
+        // Insert stock movement (lot_id included directly ΓÇö no separate UPDATE needed)
+        await tx.execute(sql.raw(`
+          INSERT INTO stock_movements
+            (company_id, product_id, lot_id, movement_type, quantity, unit_cost, total_cost,
+             reference_type, reference_id, reference_no, notes, created_by)
+          VALUES
+            (${companyId}, ${productId}, ${lotIdSql}, 'issue', ${-qty}, 0, 0,
+             'material_issue', ${id}, '${issueNo.replace(/'/g, "''")}', '${notesText}', ${createdBySql})
+        `));
+
+        // Upsert product_stock
+        const stockRow = await tx.execute(sql.raw(
+          `SELECT CAST(quantity AS NUMERIC) AS q FROM product_stock WHERE company_id = ${companyId} AND product_id = ${productId} LIMIT 1`
+        ));
+        const currentQty = stockRow.rows.length > 0 ? Number((stockRow.rows[0] as any).q || 0) : 0;
+        const newQty = currentQty - qty;
+        await tx.execute(sql.raw(`
+          INSERT INTO product_stock (company_id, product_id, quantity)
+          VALUES (${companyId}, ${productId}, ${newQty})
+          ON CONFLICT (company_id, product_id) DO UPDATE SET quantity = EXCLUDED.quantity, updated_at = NOW()
+        `));
+
+        // Deduct from warehouse stock level (from_warehouse_id on the issue header)
+        const fromWhId = issue.from_warehouse_id ? Number(issue.from_warehouse_id) : null;
+        if (fromWhId) {
+          await upsertWarehouseStockLevel(companyId, productId, fromWhId, -qty, tx);
+        }
+      }
+    });
+
+    res.json({ message: "α╕óα╕╖α╕Öα╕óα╕▒α╕Öα╕üα╕▓α╕úα╣Çα╕Üα╕┤α╕üα╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕ê", issueNo });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.delete("/api/material-issues/:id", requireAuth, requireAnyModule("inventory", "manufacturing"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const issueRows = await db.execute(sql.raw(`SELECT * FROM material_issues WHERE id = ${id}`));
+    if (!issueRows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣âα╕Üα╣Çα╕Üα╕┤α╕ü" });
+    const issue = issueRows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(issue.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    if (issue.status === "confirmed") return res.status(400).json({ message: "α╣äα╕íα╣êα╕¬α╕▓α╕íα╕▓α╕úα╕ûα╕Ñα╕Üα╣âα╕Üα╣Çα╕Üα╕┤α╕üα╕ùα╕╡α╣êα╕óα╕╖α╕Öα╕óα╕▒α╕Öα╣üα╕Ñα╣ëα╕º" });
+    await db.execute(sql.raw(`DELETE FROM material_issue_items WHERE material_issue_id = ${id}`));
+    await db.execute(sql.raw(`DELETE FROM material_issues WHERE id = ${id}`));
+    res.json({ message: "α╕Ñα╕Üα╣âα╕Üα╣Çα╕Üα╕┤α╕üα╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕ê" });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+// ==================== Production Finish (α╣âα╕Üα╕úα╕▒α╕Üα╕¬α╕┤α╕Öα╕äα╣ëα╕▓α╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢) ====================
+
+async function getNextProductionReceiptNo(companyId: number): Promise<string> {
+  const year = new Date().getFullYear();
+  const rows = await db.execute(sql.raw(
+    `SELECT COALESCE(MAX(CAST(NULLIF(SPLIT_PART(receipt_no, '-', 3), '') AS INTEGER)), 0) AS max_seq
+     FROM production_receipts WHERE company_id = ${companyId} AND receipt_no LIKE 'PF-${year}-%'`
+  ));
+  if (!rows.rows.length) throw new Error(`[PF-SEQ] MAX query returned 0 rows ΓÇö companyId=${companyId}`);
+  const seq = Number((rows.rows[0] as any).max_seq || 0) + 1;
+  return `PF-${year}-${String(seq).padStart(5, "0")}`;
+}
+
+app.get("/api/production-receipts", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const companyId = Number(req.query.companyId);
+    if (!companyId) return res.status(400).json({ message: "companyId required" });
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    const moId = req.query.moId ? Number(req.query.moId) : null;
+    let q = `SELECT pr.*, (SELECT COUNT(*) FROM production_receipt_items WHERE production_receipt_id = pr.id) AS item_count
+             FROM production_receipts pr WHERE pr.company_id = ${companyId}`;
+    if (moId && !isNaN(moId) && moId > 0) q += ` AND pr.mo_id = ${moId}`;
+    q += ` ORDER BY pr.id DESC`;
+    const rows = await db.execute(sql.raw(q));
+    res.json(rows.rows);
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.get("/api/production-receipts/:id", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`SELECT * FROM production_receipts WHERE id = ${id}`));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣âα╕Üα╕úα╕▒α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢" });
+    const receipt = rows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(receipt.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    const items = await db.execute(sql.raw(`SELECT * FROM production_receipt_items WHERE production_receipt_id = ${id} ORDER BY id`));
+    res.json({ ...receipt, items: items.rows });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.post("/api/production-receipts", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const { companyId: rawCompanyId, moId, receivedByUserId, notes, items, toWarehouseId } = req.body;
+    const companyId = Number(rawCompanyId);
+    if (!companyId || isNaN(companyId)) return res.status(400).json({ message: "companyId required" });
+    if (!items || !Array.isArray(items) || items.length === 0) return res.status(400).json({ message: "α╕òα╣ëα╕¡α╕çα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕¡α╕óα╣êα╕▓α╕çα╕Öα╣ëα╕¡α╕ó 1 α╕úα╕▓α╕óα╕üα╕▓α╕ú" });
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    // Validate moId
+    if (moId !== null && moId !== undefined) {
+      const moNum = Number(moId);
+      if (!moNum || isNaN(moNum)) throw new Error(`[PF] moId α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Öα╕òα╕▒α╕ºα╣Çα╕Ñα╕é`);
+      const moCheck = await db.execute(sql.raw(`SELECT id FROM manufacturing_orders WHERE id = ${moNum} AND company_id = ${companyId} LIMIT 1`));
+      if (!moCheck.rows.length) throw new Error(`[PF] moId=${moNum} α╣äα╕íα╣êα╕₧α╕Üα╕½α╕úα╕╖α╕¡α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë`);
+    }
+    // Validate receivedByUserId
+    let validatedReceivedBy: number | null = null;
+    if (receivedByUserId !== null && receivedByUserId !== undefined) {
+      const uid = Number(receivedByUserId);
+      if (!uid || isNaN(uid)) throw new Error(`[PF] receivedByUserId α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Öα╕òα╕▒α╕ºα╣Çα╕Ñα╕é`);
+      const uCheck = await db.execute(sql.raw(`SELECT id, role, allowed_company_ids FROM users WHERE id = ${uid} AND active = true LIMIT 1`));
+      if (!uCheck.rows.length) throw new Error(`[PF] userId=${uid} α╣äα╕íα╣êα╕₧α╕Üα╕½α╕úα╕╖α╕¡α╕Üα╕▒α╕ìα╕èα╕╡α╕ûα╕╣α╕üα╕¢α╕┤α╕ö`);
+      const u = uCheck.rows[0] as any;
+      const allowed: number[] = Array.isArray(u.allowed_company_ids) ? u.allowed_company_ids : [];
+      if (u.role !== "superadmin" && !allowed.includes(companyId)) throw new Error(`[PF] userId=${uid} α╣äα╕íα╣êα╕íα╕╡α╕¬α╕┤α╕ùα╕ÿα╕┤α╣îα╣âα╕Öα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë`);
+      validatedReceivedBy = uid;
+    }
+    // Validate all items before any write
+    type PFItem = { productId: number; productName: string; lotNumber: string | null; mfgDate: string | null; expDate: string | null; qty: number; unit: string; unitCost: number; };
+    const validated: PFItem[] = [];
+    for (const item of items) {
+      if (!item.productId) throw new Error(`[PF-ITEM] productId α╣äα╕íα╣êα╕äα╕úα╕Ü`);
+      if (!item.productName) throw new Error(`[PF-ITEM] productName α╣äα╕íα╣êα╕äα╕úα╕Ü ΓÇö productId=${item.productId}`);
+      if (!item.quantity || Number(item.quantity) <= 0) throw new Error(`[PF-ITEM] quantity α╕òα╣ëα╕¡α╕çα╕íα╕▓α╕üα╕üα╕ºα╣êα╕▓ 0 ΓÇö productId=${item.productId}`);
+      if (!item.unit) throw new Error(`[PF-ITEM] unit α╣äα╕íα╣êα╕äα╕úα╕Ü ΓÇö productId=${item.productId}`);
+      const pid = Number(item.productId);
+      const pCheck = await db.execute(sql.raw(`SELECT id FROM products WHERE id = ${pid} AND company_id = ${companyId} LIMIT 1`));
+      if (!pCheck.rows.length) throw new Error(`[PF-ITEM] productId=${pid} α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë`);
+      validated.push({ productId: pid, productName: String(item.productName), lotNumber: item.lotNumber || null, mfgDate: item.mfgDate || null, expDate: item.expDate || null, qty: Number(item.quantity), unit: String(item.unit), unitCost: Number(item.unitCost || 0) });
+    }
+    const receiptNo = await getNextProductionReceiptNo(companyId);
+    const moIdSql = (moId === null || moId === undefined) ? "NULL" : Number(moId);
+    const receivedBySql = validatedReceivedBy !== null ? validatedReceivedBy : "NULL";
+    const notesSql = (notes === null || notes === undefined || String(notes).trim() === "") ? "NULL" : `'${String(notes).replace(/'/g, "''")}'`;
+    let created: any;
+    await db.transaction(async (tx) => {
+      const toWhSql = (toWarehouseId !== null && toWarehouseId !== undefined && Number(toWarehouseId) > 0) ? Number(toWarehouseId) : "NULL";
+      const r = await tx.execute(sql.raw(`INSERT INTO production_receipts (company_id, receipt_no, mo_id, received_by_user_id, to_warehouse_id, notes, status) VALUES (${companyId}, '${receiptNo}', ${moIdSql}, ${receivedBySql}, ${toWhSql}, ${notesSql}, 'draft') RETURNING *`));
+      created = r.rows[0] as any;
+      const rid = Number(created.id);
+      for (const vi of validated) {
+        const lotSql = vi.lotNumber ? `'${vi.lotNumber.replace(/'/g, "''")}'` : "NULL";
+        const mfgSql = vi.mfgDate ? `'${vi.mfgDate}'` : "NULL";
+        const expSql = vi.expDate ? `'${vi.expDate}'` : "NULL";
+        await tx.execute(sql.raw(`INSERT INTO production_receipt_items (production_receipt_id, product_id, product_name, lot_number, mfg_date, exp_date, quantity, unit, unit_cost) VALUES (${rid}, ${vi.productId}, '${vi.productName.replace(/'/g, "''")}', ${lotSql}, ${mfgSql}, ${expSql}, ${vi.qty}, '${vi.unit.replace(/'/g, "''")}', ${vi.unitCost})`));
+      }
+    });
+    res.json({ ...created, receiptNo });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.post("/api/production-receipts/:id/confirm", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`SELECT * FROM production_receipts WHERE id = ${id}`));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣âα╕Üα╕úα╕▒α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢" });
+    const receipt = rows.rows[0] as any;
+    const companyId = Number(receipt.company_id);
+    const receiptNo = String(receipt.receipt_no);
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    if (receipt.status !== "draft") return res.status(400).json({ message: `α╕¬α╕ûα╕▓α╕Öα╕░ "${receipt.status}" α╣äα╕íα╣êα╕¬α╕▓α╕íα╕▓α╕úα╕ûα╕óα╕╖α╕Öα╕óα╕▒α╕Öα╣äα╕öα╣ë` });
+    const itemRows = await db.execute(sql.raw(`SELECT * FROM production_receipt_items WHERE production_receipt_id = ${id} ORDER BY id`));
+    const items = itemRows.rows as any[];
+    if (!items.length) return res.status(400).json({ message: "α╣âα╕Üα╕úα╕▒α╕Üα╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕¬α╕┤α╕Öα╕äα╣ëα╕▓" });
+    // Pre-flight: validate all products belong to company
+    for (const item of items) {
+      const pid = Number(item.product_id);
+      const pc = await db.execute(sql.raw(`SELECT id FROM products WHERE id = ${pid} AND company_id = ${companyId} LIMIT 1`));
+      if (!pc.rows.length) throw new Error(`[PF-CONFIRM] productId=${pid} α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë ΓÇö item.id=${item.id}`);
+    }
+    const createdBy = Number((req.user as any)?.id) || null;
+    const createdBySql = createdBy ? createdBy : "NULL";
+    const notesText = `α╕úα╕▒α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢ ${receiptNo}`.replace(/'/g, "''");
+    await db.transaction(async (tx) => {
+      // Atomic status lock
+      const locked = await tx.execute(sql.raw(`UPDATE production_receipts SET status = 'confirmed', received_at = NOW() WHERE id = ${id} AND status = 'draft' RETURNING id`));
+      if (!locked.rows.length) throw new Error(`[PF-CONFIRM] α╣âα╕Üα╕úα╕▒α╕Ü id=${id} α╕ûα╕╣α╕üα╕óα╕╖α╕Öα╕óα╕▒α╕Öα╣äα╕¢α╣üα╕Ñα╣ëα╕ºα╕½α╕úα╕╖α╕¡α╕íα╕╡α╕üα╕▓α╕úα╕¢α╕úα╕░α╕íα╕ºα╕Ñα╕£α╕Ñα╕₧α╕úα╣ëα╕¡α╕íα╕üα╕▒α╕Ö`);
+      let totalQty = 0;
+      for (const item of items) {
+        const pid = Number(item.product_id);
+        const qty = Number(item.quantity);
+        const unitCost = Number(item.unit_cost || 0);
+        const totalCost = qty * unitCost;
+        totalQty += qty;
+        // Create product lot (FG)
+        let lotId: number | null = null;
+        if (item.lot_number) {
+          const lotSql = `'${String(item.lot_number).replace(/'/g, "''")}'`;
+          const mfgSql = item.mfg_date ? `'${item.mfg_date}'` : "NULL";
+          const expSql = item.exp_date ? `'${item.exp_date}'` : "NULL";
+          const lotR = await tx.execute(sql.raw(`INSERT INTO product_lots (company_id, product_id, lot_number, manufacturing_date, expiry_date, quantity, unit_cost, status) VALUES (${companyId}, ${pid}, ${lotSql}, ${mfgSql}, ${expSql}, ${qty}, ${unitCost}, 'active') RETURNING id`));
+          lotId = Number((lotR.rows[0] as any).id);
+        }
+        const lotIdSql = lotId !== null ? lotId : "NULL";
+        // Update product_stock
+        const stockRow = await tx.execute(sql.raw(`SELECT CAST(quantity AS NUMERIC) AS q FROM product_stock WHERE company_id = ${companyId} AND product_id = ${pid} LIMIT 1`));
+        const currentQty = stockRow.rows.length > 0 ? Number((stockRow.rows[0] as any).q || 0) : 0;
+        await tx.execute(sql.raw(`INSERT INTO product_stock (company_id, product_id, quantity) VALUES (${companyId}, ${pid}, ${currentQty + qty}) ON CONFLICT (company_id, product_id) DO UPDATE SET quantity = EXCLUDED.quantity, updated_at = NOW()`));
+        // Stock movement
+        await tx.execute(sql.raw(`INSERT INTO stock_movements (company_id, product_id, lot_id, movement_type, quantity, unit_cost, total_cost, reference_type, reference_id, reference_no, notes, created_by) VALUES (${companyId}, ${pid}, ${lotIdSql}, 'production_finish', ${qty}, ${unitCost}, ${totalCost}, 'production_receipt', ${id}, '${receiptNo.replace(/'/g, "''")}', '${notesText}', ${createdBySql})`));
+        // Add to destination warehouse stock level (to_warehouse_id on the receipt header)
+        const toWhId = receipt.to_warehouse_id ? Number(receipt.to_warehouse_id) : null;
+        if (toWhId) {
+          await upsertWarehouseStockLevel(companyId, pid, toWhId, qty, tx);
+        }
+      }
+      // Update MO completed_qty if linked
+      if (receipt.mo_id) {
+        await tx.execute(sql.raw(`UPDATE manufacturing_orders SET completed_qty = CAST(COALESCE(completed_qty, 0) AS NUMERIC) + ${totalQty} WHERE id = ${Number(receipt.mo_id)}`));
+      }
+    });
+    res.json({ message: "α╕óα╕╖α╕Öα╕óα╕▒α╕Öα╕üα╕▓α╕úα╕úα╕▒α╕Üα╕¬α╕┤α╕Öα╕äα╣ëα╕▓α╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢α╕¬α╕│α╣Çα╕úα╣çα╕ê", receiptNo });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.delete("/api/production-receipts/:id", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`SELECT * FROM production_receipts WHERE id = ${id}`));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣âα╕Üα╕úα╕▒α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢" });
+    const receipt = rows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(receipt.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    if (receipt.status === "confirmed") return res.status(400).json({ message: "α╣äα╕íα╣êα╕¬α╕▓α╕íα╕▓α╕úα╕ûα╕Ñα╕Üα╣âα╕Üα╕úα╕▒α╕Üα╕ùα╕╡α╣êα╕óα╕╖α╕Öα╕óα╕▒α╕Öα╣üα╕Ñα╣ëα╕º" });
+    await db.execute(sql.raw(`DELETE FROM production_receipt_items WHERE production_receipt_id = ${id}`));
+    await db.execute(sql.raw(`DELETE FROM production_receipts WHERE id = ${id}`));
+    res.json({ message: "α╕Ñα╕Üα╣âα╕Üα╕úα╕▒α╕Üα╕¬α╕│α╣Çα╕úα╣çα╕êα╕úα╕╣α╕¢α╕¬α╕│α╣Çα╕úα╣çα╕ê" });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+// ==================== NCR (Non-Conformance Report) ====================
+
+async function getNextNcrNo(companyId: number): Promise<string> {
+  const year = new Date().getFullYear();
+  const rows = await db.execute(sql.raw(
+    `SELECT COALESCE(MAX(CAST(NULLIF(SPLIT_PART(ncr_no, '-', 3), '') AS INTEGER)), 0) AS max_seq
+     FROM ncr_reports WHERE company_id = ${companyId} AND ncr_no LIKE 'NCR-${year}-%'`
+  ));
+  if (!rows.rows.length) throw new Error(`[NCR-SEQ] MAX query returned 0 rows`);
+  const seq = Number((rows.rows[0] as any).max_seq || 0) + 1;
+  return `NCR-${year}-${String(seq).padStart(5, "0")}`;
+}
+
+app.get("/api/ncr-reports", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const companyId = Number(req.query.companyId);
+    if (!companyId) return res.status(400).json({ message: "companyId required" });
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    const moId = req.query.moId ? Number(req.query.moId) : null;
+    let q = `SELECT * FROM ncr_reports WHERE company_id = ${companyId}`;
+    if (moId && !isNaN(moId) && moId > 0) q += ` AND mo_id = ${moId}`;
+    q += ` ORDER BY id DESC`;
+    const rows = await db.execute(sql.raw(q));
+    res.json(rows.rows);
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.get("/api/ncr-reports/:id", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`SELECT * FROM ncr_reports WHERE id = ${id}`));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Ü NCR" });
+    const ncr = rows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(ncr.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    res.json(ncr);
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.post("/api/ncr-reports", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const { companyId: rawCompanyId, moId, productId, productName, defectQty, defectType, description, correctiveAction } = req.body;
+    const companyId = Number(rawCompanyId);
+    if (!companyId || isNaN(companyId)) return res.status(400).json({ message: "companyId required" });
+    if (!productName || String(productName).trim() === "") return res.status(400).json({ message: "productName required" });
+    const ac = await checkDocOwnership(companyId, req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    if (moId !== null && moId !== undefined) {
+      const moNum = Number(moId);
+      if (!moNum || isNaN(moNum)) throw new Error(`[NCR] moId α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Öα╕òα╕▒α╕ºα╣Çα╕Ñα╕é`);
+      const moCheck = await db.execute(sql.raw(`SELECT id FROM manufacturing_orders WHERE id = ${moNum} AND company_id = ${companyId} LIMIT 1`));
+      if (!moCheck.rows.length) throw new Error(`[NCR] moId=${moNum} α╣äα╕íα╣êα╕₧α╕Üα╕½α╕úα╕╖α╕¡α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë`);
+    }
+    if (productId !== null && productId !== undefined) {
+      const pid = Number(productId);
+      const pc = await db.execute(sql.raw(`SELECT id FROM products WHERE id = ${pid} AND company_id = ${companyId} LIMIT 1`));
+      if (!pc.rows.length) throw new Error(`[NCR] productId=${pid} α╣äα╕íα╣êα╣âα╕èα╣êα╕éα╕¡α╕çα╕Üα╕úα╕┤α╕⌐α╕▒α╕ùα╕Öα╕╡α╣ë`);
+    }
+    const ncrNo = await getNextNcrNo(companyId);
+    const createdBy = Number((req.user as any)?.id) || null;
+    const moIdSql = (moId === null || moId === undefined) ? "NULL" : Number(moId);
+    const productIdSql = (productId === null || productId === undefined) ? "NULL" : Number(productId);
+    const defectTypeSafe = ["dimension", "surface", "function", "material", "other"].includes(defectType) ? defectType : "other";
+    const descSql = description ? `'${String(description).replace(/'/g, "''")}'` : "NULL";
+    const caSql = correctiveAction ? `'${String(correctiveAction).replace(/'/g, "''")}'` : "NULL";
+    const qty = Number(defectQty || 0);
+    const created = await db.execute(sql.raw(`INSERT INTO ncr_reports (company_id, ncr_no, mo_id, product_id, product_name, defect_qty, defect_type, description, corrective_action, status, created_by) VALUES (${companyId}, '${ncrNo}', ${moIdSql}, ${productIdSql}, '${String(productName).replace(/'/g, "''")}', ${qty}, '${defectTypeSafe}', ${descSql}, ${caSql}, 'open', ${createdBy || "NULL"}) RETURNING *`));
+    res.json({ ...created.rows[0], ncrNo });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.patch("/api/ncr-reports/:id", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`SELECT * FROM ncr_reports WHERE id = ${id}`));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Ü NCR" });
+    const ncr = rows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(ncr.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    const { status, correctiveAction, description } = req.body;
+    const validStatuses = ["open", "in_progress", "closed"];
+    if (status && !validStatuses.includes(status)) return res.status(400).json({ message: `status α╕òα╣ëα╕¡α╕çα╣Çα╕¢α╣çα╕Ö: ${validStatuses.join(", ")}` });
+    const newStatus = status || ncr.status;
+    const closedAt = newStatus === "closed" && ncr.status !== "closed" ? "NOW()" : (ncr.closed_at ? `'${ncr.closed_at}'` : "NULL");
+    const caSql = correctiveAction !== undefined ? `'${String(correctiveAction).replace(/'/g, "''")}'` : `'${String(ncr.corrective_action || "").replace(/'/g, "''")}'`;
+    const descSql = description !== undefined ? `'${String(description).replace(/'/g, "''")}'` : (ncr.description ? `'${String(ncr.description).replace(/'/g, "''")}'` : "NULL");
+    const updated = await db.execute(sql.raw(`UPDATE ncr_reports SET status = '${newStatus}', corrective_action = ${caSql}, description = ${descSql}, closed_at = ${closedAt} WHERE id = ${id} RETURNING *`));
+    res.json(updated.rows[0]);
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
+app.delete("/api/ncr-reports/:id", requireAuth, requireModule("inventory"), async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const rows = await db.execute(sql.raw(`SELECT * FROM ncr_reports WHERE id = ${id}`));
+    if (!rows.rows.length) return res.status(404).json({ message: "α╣äα╕íα╣êα╕₧α╕Ü NCR" });
+    const ncr = rows.rows[0] as any;
+    const ac = await checkDocOwnership(Number(ncr.company_id), req.user);
+    if (!ac.allowed) return res.status(403).json({ message: ac.message });
+    if (ncr.status === "closed") return res.status(400).json({ message: "α╣äα╕íα╣êα╕¬α╕▓α╕íα╕▓α╕úα╕ûα╕Ñα╕Ü NCR α╕ùα╕╡α╣êα╕¢α╕┤α╕öα╣üα╕Ñα╣ëα╕º" });
+    await db.execute(sql.raw(`DELETE FROM ncr_reports WHERE id = ${id}`));
+    res.json({ message: "α╕Ñα╕Ü NCR α╕¬α╕│α╣Çα╕úα╣çα╕ê" });
+  } catch (err: any) { res.status(400).json({ message: err.message }); }
+});
+
 
 }

@@ -22,6 +22,7 @@ import {
 import { apiRequest } from "@/lib/queryClient";
 import { useUpload } from "@/hooks/use-upload";
 import { objectPathToUrl } from "@/lib/utils";
+import { pdfFirstPageToPngFile } from "@/lib/pdf-page-to-image";
 
 interface FormField {
   key: string;
@@ -235,11 +236,15 @@ export default function CustomFormTemplates() {
   });
 
   const handleBgUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    let file = e.target.files?.[0];
     if (!file || !editing) return;
-    setBgPreviewUrl(URL.createObjectURL(file));
     setBgUploading(true);
     try {
+      if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        file = await pdfFirstPageToPngFile(file);
+        toast({ title: "แปลง PDF หน้าแรกเป็นรูปพื้นหลังแล้ว" });
+      }
+      setBgPreviewUrl(URL.createObjectURL(file));
       const result = await uploadFile(file);
       if (result?.objectPath) {
         const url = objectPathToUrl(result.objectPath);
@@ -255,6 +260,7 @@ export default function CustomFormTemplates() {
       setBgPreviewUrl(editing.backgroundImageUrl || "");
     } finally {
       setBgUploading(false);
+      if (fileRef.current) fileRef.current.value = "";
     }
   }, [editing, uploadFile, toast]);
 
@@ -272,7 +278,7 @@ export default function CustomFormTemplates() {
       setEditing(emptyTemplate(companyId!));
       setBgPreviewUrl("");
     }
-    setBgFile(null);
+    if (fileRef.current) fileRef.current.value = "";
   }, [companyId]);
 
   const updateField = useCallback((index: number, key: keyof FormField, value: any) => {
@@ -454,12 +460,13 @@ export default function CustomFormTemplates() {
                   </div>
                   <div>
                     <Label className="text-xs">รูปฟอร์มเปล่า (พื้นหลัง)</Label>
+                    <p className="text-[10px] text-muted-foreground mt-0.5">รองรับ PNG/JPG หรือ PDF (ใช้หน้าแรกเป็นพื้นหลัง)</p>
                     <div className="flex gap-2 mt-1">
                       <Button variant="outline" size="sm" onClick={() => fileRef.current?.click()} className="gap-1" disabled={bgUploading} data-testid="button-upload-bg">
                         {bgUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-                        {bgUploading ? "กำลังอัพโหลด..." : "อัพโหลดรูปฟอร์ม"}
+                        {bgUploading ? "กำลังอัพโหลด..." : "อัพโหลดฟอร์ม (รูป/PDF)"}
                       </Button>
-                      <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={handleBgUpload} />
+                      <input ref={fileRef} type="file" accept="image/*,application/pdf,.pdf" className="hidden" onChange={handleBgUpload} />
                       {(bgPreviewUrl || editing.backgroundImageUrl) && (
                         <Button variant="ghost" size="sm" onClick={() => { setEditing({ ...editing, backgroundImageUrl: null }); setBgPreviewUrl(""); }}>
                           <X className="h-4 w-4" /> ลบรูป

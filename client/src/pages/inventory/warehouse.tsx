@@ -228,6 +228,7 @@ export default function WarehousePage(props: { Wrapper?: React.ComponentType<{ c
       return r.json();
     },
     enabled: !!companyId,
+    refetchOnMount: "always",
   });
 
   const { data: movements = [] } = useQuery<StockMovement[]>({

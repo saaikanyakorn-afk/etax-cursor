@@ -76,6 +76,7 @@ export default function ChartOfAccounts() {
   const [mappingSelections, setMappingSelections] = useState<Record<string, string>>({});
   const [applyingMapping, setApplyingMapping] = useState(false);
   const [seeding, setSeeding] = useState(false);
+  const [formulaSeeding, setFormulaSeeding] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const fetchAccounts = async () => {
@@ -170,7 +171,7 @@ export default function ChartOfAccounts() {
       const res = await apiRequest("POST", "/api/accounts/seed-standard", { companyId });
       const data = await res.json();
       if (res.ok) {
-        toast({ title: `สร้างผังบัญชีมาตรฐานสำเร็จ ${data.count} รายการ` });
+        toast({ title: `สร้างผังบัญชีมาตรฐานสำเร็จ ${data.count} รายการ (รวมสูตรบัญชี)` });
         fetchAccounts();
       } else {
         toast({ title: data.message || "เกิดข้อผิดพลาด", variant: "destructive" });
@@ -179,6 +180,23 @@ export default function ChartOfAccounts() {
       toast({ title: "เกิดข้อผิดพลาด", variant: "destructive" });
     }
     setSeeding(false);
+  };
+
+  const handleSeedFormulas = async () => {
+    if (!companyId) { toast({ title: "กรุณาเลือกบริษัทก่อน", variant: "destructive" }); return; }
+    setFormulaSeeding(true);
+    try {
+      const res = await apiRequest("POST", "/api/accounting-formulas/seed", { companyId });
+      const data = await res.json();
+      if (res.ok) {
+        toast({ title: data.message || "สร้างสูตรมาตรฐานสำเร็จ" });
+      } else {
+        toast({ title: data.message || "เกิดข้อผิดพลาด", variant: "destructive" });
+      }
+    } catch {
+      toast({ title: "เกิดข้อผิดพลาด", variant: "destructive" });
+    }
+    setFormulaSeeding(false);
   };
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -321,6 +339,19 @@ export default function ChartOfAccounts() {
                   >
                     {seeding ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Settings2 className="h-4 w-4 mr-1" />}
                     ใช้ผังบัญชีมาตรฐาน
+                  </Button>
+                )}
+                {accts.length > 0 && !loading && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-9 text-xs border-[#05b187] text-[#05b187] hover:bg-[#05b187]/10"
+                    data-testid="button-seed-formulas-coa"
+                    onClick={handleSeedFormulas}
+                    disabled={formulaSeeding}
+                  >
+                    {formulaSeeding ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <FileSpreadsheet className="h-4 w-4 mr-1" />}
+                    สร้างสูตรมาตรฐาน
                   </Button>
                 )}
                 <Button

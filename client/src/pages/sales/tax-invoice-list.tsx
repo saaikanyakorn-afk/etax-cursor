@@ -13,10 +13,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import {
   Search, Plus, FileText, Edit2, Trash2, Eye, ChevronRight, Download,
   CheckCircle2, Clock, AlertCircle, XCircle, Minus, Copy, FileOutput, FileMinus, MoreHorizontal, Link2, MessageSquare, Printer,
-  BookOpen, ExternalLink, Calendar as CalendarIcon, CreditCard, DollarSign, FileCheck, Send, Mail, Loader2, Paperclip, FileDown
+  BookOpen, ExternalLink, Calendar as CalendarIcon, CreditCard, DollarSign, FileCheck, Send, Mail, MailCheck, Loader2, Paperclip, FileDown, Upload
 } from "lucide-react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import LineSendDialog from "@/components/line-send-dialog";
+import SendEmailDialog from "@/components/send-email-dialog";
 import JournalViewDialog from "@/components/journal-view-dialog";
 import RelatedDocsDialog from "@/components/related-docs-dialog";
 import AttachmentViewDialog from "@/components/attachment-view-dialog";
@@ -95,7 +96,7 @@ export default function TaxInvoiceList() {
 
   const [searchText, setSearchText] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("search") || "";
+    return params.get("search") || params.get("taxInvoiceNo") || "";
   });
   const [expandedRows, setExpandedRows] = useState<Set<number>>(new Set());
   const [relatedDoc, setRelatedDoc] = useState<{ open: boolean; id: number; docNo: string } | null>(null);
@@ -103,6 +104,7 @@ export default function TaxInvoiceList() {
   const [attachDoc, setAttachDoc] = useState<{ open: boolean; attachedUrl: string; docNo: string } | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [lineDialog, setLineDialog] = useState<{ open: boolean; url: string; docNo: string; customerName: string }>({ open: false, url: "", docNo: "", customerName: "" });
+  const [emailDialog, setEmailDialog] = useState<{ open: boolean; id: number; email: string; docNo: string; customerName: string } | null>(null);
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterBranch, setFilterBranch] = useState("all");
   const now = new Date();
@@ -125,6 +127,24 @@ export default function TaxInvoiceList() {
     },
     enabled: !!companyId,
   });
+
+  const { data: paymentMethodsList = [] } = useQuery<any[]>({
+    queryKey: ["/api/payment-methods", companyId],
+    queryFn: async () => {
+      if (!companyId) return [];
+      const res = await fetch(`/api/payment-methods?companyId=${companyId}`, { credentials: "include" });
+      if (!res.ok) return [];
+      return res.json();
+    },
+    enabled: !!companyId,
+  });
+
+  const isCashMethod = (pm: string) => {
+    if (!pm) return false;
+    if (pm === "เงินสด") return true;
+    const found = paymentMethodsList.find((m: any) => m.accountCode === pm);
+    return !!(found && (found.name === "เงินสด" || found.nameTh === "เงินสด"));
+  };
 
   const { data: etaxSettings } = useQuery({
     queryKey: ["/api/etax/settings", companyId],
@@ -309,6 +329,9 @@ export default function TaxInvoiceList() {
                   </>
                 )}
                 <ListExportButton data={filtered} columns={exportColumns} fileName="ใบกำกับภาษี" />
+                <Button data-testid="button-import" variant="outline" onClick={() => navigate("/sales/tax-invoice/import")} className="h-9 text-sm px-4 border-[#05b187] text-[#05b187]">
+                  <Upload className="h-3.5 w-3.5 mr-1" /> นำเข้า Excel
+                </Button>
                 <Button data-testid="button-create" onClick={() => navigate("/sales/tax-invoice/new")} className="h-9 text-sm px-4">
                   <Plus className="h-3.5 w-3.5 mr-1" /> สร้างใบกำกับภาษี
                 </Button>
@@ -446,14 +469,14 @@ export default function TaxInvoiceList() {
                               <span className="font-semibold text-slate-800">{inv.customerName}</span>
                             </div>
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 text-xs text-muted-foreground">
-                              {inv.paymentMethod === "เครดิต" ? (
-                                <span className="text-purple-600">Credit[TIV]</span>
-                              ) : (() => {
+                            {!inv.paymentMethod ? null : (inv.paymentMethod && inv.paymentMethod !== "เครดิต") ? (() => {
                                 const ref = inv.refDoc || inv.referenceNo;
                                 const refPrefix = ref ? ref.replace(/\d.*$/, "").toUpperCase() : null;
                                 const label = refPrefix ? `Cash[${refPrefix}-TIV]` : "Cash[TIV]";
-                                return inv.paymentMethod ? <span className="text-green-600">{label}</span> : null;
-                              })()}
+                                return <span className="text-green-600">{label}</span>;
+                              })() : (
+                                <span className="text-purple-600">Credit[TIV]</span>
+                              )}
                               {inv.customerAddress && (
                                 <span className="flex items-center gap-0.5 text-blue-500 cursor-pointer hover:underline" onClick={() => window.open(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(inv.customerAddress)}`, '_blank')}>
                                   <ExternalLink className="h-3 w-3" /> ดูแผนที่
@@ -495,7 +518,7 @@ export default function TaxInvoiceList() {
                               const whtAmt = parseFloat(String(inv.withholdingTax || inv.whtAmount || 0));
                               const grossTotal = total + whtAmt;
                               const PAID_STATUSES = ["paid", "cash", "credit_card", "cheque_done", "transfer_done", "paid_by_ar", "completed"];
-                              const isPaid = PAID_STATUSES.includes(inv.status) || inv.paymentStatus === "paid" || inv.paymentStatus === "success";
+                              const isPaid = PAID_STATUSES.includes(inv.status) || inv.paymentStatus === "paid" || inv.paymentStatus === "success" || !!(inv.paymentMethod && inv.paymentMethod !== "เครดิต");
                               const effectiveTotal = grossTotal - cnAmt;
                               const outstanding = isPaid ? 0 : Math.max(0, effectiveTotal - paid);
                               const isCreditUnpaid = inv.paymentMethod === "เครดิต" && !isPaid;
@@ -536,7 +559,9 @@ export default function TaxInvoiceList() {
                                 transfer_done: { label: "โอนแล้ว", cls: "bg-emerald-50 text-emerald-600 border-emerald-200" },
                                 completed: { label: "เสร็จสิ้น", cls: "bg-emerald-50 text-emerald-600 border-emerald-200" },
                               };
-                              const effectiveStatus = inv.hasBillingNote && !["paid", "transfer_done", "completed", "cash", "credit_card", "cheque_done", "cancel", "cancelled"].includes(inv.status) ? "billing_note" : inv.status;
+                              const effectiveStatus = (inv.paymentMethod && inv.paymentMethod !== "เครดิต")
+                                ? "cash"
+                                : (inv.hasBillingNote && !["paid", "transfer_done", "completed", "cash", "credit_card", "cheque_done", "cancel", "cancelled"].includes(inv.status) ? "billing_note" : inv.status);
                               const a = approvalMap[effectiveStatus] || { label: "-", cls: "bg-slate-50 text-slate-500 border-slate-200" };
                               return (
                                 <>
@@ -590,6 +615,9 @@ export default function TaxInvoiceList() {
                                   } catch {}
                                 }} className="flex gap-2 text-green-600">
                                   <MessageSquare className="h-3.5 w-3.5" /> ส่งผ่าน LINE
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => setEmailDialog({ open: true, id: inv.id, email: "", docNo: inv.taxInvoiceNo, customerName: inv.customerName || "" })} className="flex gap-2" style={{ color: "var(--theme-primary)" }}>
+                                  <MailCheck className="h-3.5 w-3.5" /> ส่งอีเมล
                                 </DropdownMenuItem>
                                 {etaxEnabled && !inv.etaxSentAt && (
                                   <DropdownMenuItem
@@ -734,6 +762,21 @@ export default function TaxInvoiceList() {
         taxInvoiceId={etaxDialog.invId}
         taxInvoiceNo={etaxDialog.invNo}
       />
+      {emailDialog && (
+        <SendEmailDialog
+          open={emailDialog.open}
+          onOpenChange={(open) => { if (!open) setEmailDialog(null); }}
+          defaultEmail={emailDialog.email}
+          docLabel="ใบกำกับภาษี"
+          docNo={emailDialog.docNo}
+          onConfirm={async (email) => {
+            const res = await apiRequest("POST", `/api/documents/tax_invoice/${emailDialog.id}/send-email`, { recipientEmail: email, recipientName: emailDialog.customerName });
+            const data = await res.json();
+            toast({ title: data.success !== false ? "ส่งอีเมลสำเร็จ" : "ส่งไม่สำเร็จ", description: data.message, variant: data.success !== false ? ("success" as any) : "destructive" });
+            if (data.success !== false) setEmailDialog(null);
+          }}
+        />
+      )}
     </Layout>
   );
 }

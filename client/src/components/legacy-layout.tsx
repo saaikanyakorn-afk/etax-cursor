@@ -162,8 +162,8 @@ function LegacyLayoutInner({ children }: { children: React.ReactNode }) {
               <FolderArchive className="h-5 w-5" />
             </div>
             <div className="flex flex-col">
-              <span className="font-heading tracking-tight text-white leading-none text-base font-semibold">TRCloud Archive</span>
-              <span className="text-[9px] font-medium text-white/70 uppercase tracking-widest mt-1">Legacy Data Viewer</span>
+              <span className="font-heading tracking-tight text-white leading-none text-base font-semibold">คลังข้อมูลเดิม</span>
+              <span className="text-[9px] font-medium text-white/70 uppercase tracking-widest mt-1">ดู / นำเข้าข้อมูลเดิม</span>
             </div>
           </Link>
           <button
@@ -320,7 +320,7 @@ function LegacyLayoutInner({ children }: { children: React.ReactNode }) {
           </button>
           <FolderArchive className="h-4.5 w-4.5" style={{ color: themeColors.primary }} />
           <div className="text-sm font-medium text-slate-600">
-            TRCloud Archive
+            คลังข้อมูลเดิม
           </div>
           {selectedCompany && (
             <span className="text-xs text-slate-400 ml-2">— {selectedCompany.name}</span>

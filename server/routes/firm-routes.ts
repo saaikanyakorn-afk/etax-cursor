@@ -10,7 +10,106 @@ import * as XLSX from "xlsx";
 import { z } from "zod";
 import { getChartOfAccounts } from "@shared/chart-of-accounts";
 import { CHART_TO_BUSINESS_TYPE } from "@shared/accounting-formulas";
+import {
+  FIRM_IMPORT_COL_MAP,
+  FIRM_IMPORT_HEADERS,
+  FIRM_IMPORT_SAMPLE_ROW,
+  FIRM_CHART_TEMPLATE_GUIDE,
+  normalizeFirmChartTemplate,
+} from "@shared/firm-client-import";
 import { decodeMulterFilename } from "../utils/safe-filename";
+import { normalizeCompanyBusinessType } from "@shared/accounting-formula-scope";
+import { ensureContactForFirmClient, syncFirmClientToContact, pickFirmClientToContactFields } from "../firm-contact-sync";
+import { syncFirmClientToTenantBoards } from "../firm-board-sync";
+
+/** ลูกค้าสำนักงานที่อยู่ใน tenant ของผู้เรียกเท่านั้น */
+async function getFirmClientForTenant(clientId: number, tenantId: number | null | undefined) {
+  if (!tenantId) return null;
+  const [row] = await db
+    .select({
+      id: firmClients.id,
+      companyId: firmClients.companyId,
+      name: firmClients.name,
+      chartTemplate: firmClients.chartTemplate,
+      businessType: firmClients.businessType,
+    })
+    .from(firmClients)
+    .innerJoin(companies, eq(firmClients.companyId, companies.id))
+    .where(and(eq(firmClients.id, clientId), eq(companies.tenantId, tenantId)))
+    .limit(1);
+  return row ?? null;
+}
+
+export async function applyAccountingSetupForCompany(
+  companyId: number,
+  opts: {
+    chartTemplate?: string;
+    businessType?: string;
+    seedFormulas?: boolean;
+  },
+): Promise<{
+  accountsCreated: number;
+  formulasCreated: number;
+  formulasSkipped: number;
+  chartSkipped: boolean;
+  messages: string[];
+}> {
+  const messages: string[] = [];
+  const [company] = await db.select().from(companies).where(eq(companies.id, companyId));
+  if (!company) throw new Error("ไม่พบบริษัทลูกค้า");
+
+  const biz = normalizeCompanyBusinessType(opts.businessType || company.businessType || "mixed");
+  if (opts.businessType || company.businessType !== biz) {
+    await storage.updateCompany(companyId, { businessType: biz });
+  }
+
+  const existingRows = await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.companyId, companyId)).limit(1);
+  const hasChart = existingRows.length > 0;
+
+  let accountsCreated = 0;
+  const template = opts.chartTemplate && opts.chartTemplate !== "none" ? opts.chartTemplate : null;
+  if (template && !hasChart) {
+    const templateAccounts = getChartOfAccounts(template);
+    if (templateAccounts.length > 0) {
+      await db.insert(accounts).values(
+        templateAccounts.map((acc) => ({
+          companyId,
+          code: acc.code,
+          name: acc.name,
+          nameTh: acc.nameTh,
+          nameZh: acc.nameZh,
+          type: acc.type,
+          parentCode: acc.parentCode,
+          isHeader: acc.isHeader,
+        })),
+      );
+      accountsCreated = templateAccounts.length;
+      messages.push(`สร้างผังบัญชี ${accountsCreated} รายการ`);
+    }
+  } else if (template && hasChart) {
+    messages.push("ข้ามผังบัญชี — บริษัทนี้มีผังอยู่แล้ว");
+  } else if (!template && !hasChart) {
+    messages.push("ยังไม่มีผัง — เลือก template หรือนำเข้าที่หน้าผังบัญชี");
+  }
+
+  let formulasCreated = 0;
+  let formulasSkipped = 0;
+  if (opts.seedFormulas !== false) {
+    const seedResult = await storage.seedDefaultFormulas(companyId, biz);
+    formulasCreated = seedResult.created;
+    formulasSkipped = seedResult.skipped;
+    if (formulasCreated > 0) messages.push(`สร้างสูตร ${formulasCreated} ชุด`);
+    if (formulasSkipped > 0 && formulasCreated === 0) messages.push(`สูตรครบแล้ว (${formulasSkipped} ชุด)`);
+  }
+
+  return {
+    accountsCreated,
+    formulasCreated,
+    formulasSkipped,
+    chartSkipped: !!hasChart && !!template,
+    messages,
+  };
+}
 
 export function registerFirmRoutes(app: Express) {
 app.get("/api/firm-clients", requireAuth, requireModule("firm-mgmt"), async (req, res) => {
@@ -94,41 +193,24 @@ app.post("/api/firm-clients", requireAuth, requireModule("firm-mgmt"), async (re
       }).returning();
 
       let linkedContactId: number | null = null;
-      if (firmCompany) {
-        let existingContact: any = null;
-        if (parsed.taxId && parsed.taxId.trim()) {
-          const [byTax] = await tx.select().from(contacts)
-            .where(and(eq(contacts.companyId, firmCompany.id), eq(contacts.taxId, parsed.taxId.trim()), eq(contacts.active, true))).limit(1);
-          existingContact = byTax || null;
-        }
-        if (!existingContact) {
-          const [byName] = await tx.select().from(contacts)
-            .where(and(eq(contacts.companyId, firmCompany.id), ilike(contacts.name, parsed.name), eq(contacts.active, true))).limit(1);
-          existingContact = byName || null;
-        }
-        if (existingContact) {
-          linkedContactId = existingContact.id;
-        } else {
-          const contactCode = await storage.getNextContactCode(firmCompany.id);
-          const [contact] = await tx.insert(contacts).values({
-            companyId: firmCompany.id,
-            code: contactCode,
+      if (firmCompany && currentUser.tenantId) {
+        linkedContactId = await ensureContactForFirmClient(
+          currentUser.tenantId,
+          {
             name: parsed.name,
-            nameEn: parsed.nameEn || null,
-            nameZh: parsed.nameZh || null,
-            type: "customer",
-            taxId: parsed.taxId || null,
-            branch: parsed.branch || "สำนักงานใหญ่",
-            address: parsed.address || null,
-            addressEn: parsed.addressEn || null,
-            addressZh: parsed.addressZh || null,
-            phone: parsed.phone || null,
-            email: parsed.email || null,
-            contactPerson: parsed.contactPerson || null,
-            active: true,
-          }).returning();
-          linkedContactId = contact.id;
-        }
+            nameEn: parsed.nameEn,
+            nameZh: parsed.nameZh,
+            taxId: parsed.taxId,
+            branch: parsed.branch,
+            address: parsed.address,
+            addressEn: parsed.addressEn,
+            addressZh: parsed.addressZh,
+            phone: parsed.phone,
+            email: parsed.email,
+            contactPerson: parsed.contactPerson,
+          },
+          tx,
+        );
       }
 
       const [client] = await tx.insert(firmClients).values({
@@ -157,63 +239,15 @@ app.post("/api/firm-clients", requireAuth, requireModule("firm-mgmt"), async (re
 
     await storage.seedDefaultFormulas(result.companyId, businessType);
 
-    try {
-      const tenantBoards = await db.select({ id: workBoards.id })
-        .from(workBoards)
-        .innerJoin(companies, eq(workBoards.companyId, companies.id))
-        .where(eq(companies.tenantId, currentUser.tenantId));
-      const boardIds = tenantBoards.map(b => b.id);
-
-      for (const boardId of boardIds) {
-        const existingItem = await db.select({ id: workBoardItems.id })
-          .from(workBoardItems)
-          .where(and(eq(workBoardItems.boardId, boardId), eq(workBoardItems.name, parsed.name)))
-          .limit(1);
-        if (existingItem.length > 0) continue;
-
-        const groups = await db.select({ id: workBoardGroups.id })
-          .from(workBoardGroups)
-          .where(eq(workBoardGroups.boardId, boardId))
-          .orderBy(asc(workBoardGroups.position))
-          .limit(1);
-        if (groups.length === 0) continue;
-
-        const personCols = await db.select({ id: workBoardColumns.id })
-          .from(workBoardColumns)
-          .where(and(eq(workBoardColumns.boardId, boardId), eq(workBoardColumns.columnType, "person")));
-        const taxIdCols = await db.select({ id: workBoardColumns.id })
-          .from(workBoardColumns)
-          .where(and(eq(workBoardColumns.boardId, boardId), eq(workBoardColumns.name, "เลขผู้เสียภาษี")));
-
-        const cellValues: Record<string, string> = {};
-        if (personCols.length > 0 && result.client.assignedTo) {
-          cellValues[String(personCols[0].id)] = String(result.client.assignedTo);
-        }
-        if (taxIdCols.length > 0 && parsed.taxId) {
-          cellValues[String(taxIdCols[0].id)] = parsed.taxId;
-        }
-
-        const lastItem = await db.select({ position: workBoardItems.position })
-          .from(workBoardItems)
-          .where(and(eq(workBoardItems.boardId, boardId), eq(workBoardItems.groupId, groups[0].id)))
-          .orderBy(desc(workBoardItems.position)).limit(1);
-        const nextPos = lastItem.length > 0 ? lastItem[0].position + 1 : 0;
-
-        await db.insert(workBoardItems).values({
-          boardId,
-          groupId: groups[0].id,
-          name: parsed.name,
-          position: nextPos,
-          createdBy: currentUser.id,
-          firmClientId: result.client.id,
-          cellValues: JSON.stringify(cellValues),
-        });
-      }
-      if (boardIds.length > 0) {
-        console.log(`[Auto-sync] New firm client "${parsed.name}" added to ${boardIds.length} board(s)`);
-      }
-    } catch (boardErr: any) {
-      console.error("[Auto-sync] Board insert error:", boardErr.message);
+    if (currentUser.tenantId) {
+      await syncFirmClientToTenantBoards({
+        tenantId: currentUser.tenantId,
+        firmClientId: result.client.id,
+        name: parsed.name,
+        taxId: parsed.taxId,
+        assignedTo: result.client.assignedTo,
+        createdByUserId: currentUser.id,
+      });
     }
 
     res.status(201).json(result.client);
@@ -224,6 +258,118 @@ app.post("/api/firm-clients", requireAuth, requireModule("firm-mgmt"), async (re
     if (isDbConnectionError(err)) {
       return res.status(503).json({ message: "ฐานข้อมูลไม่พร้อมให้บริการชั่วคราว กรุณาลองใหม่อีกครั้ง" });
     }
+    res.status(400).json({ message: err.message });
+  }
+});
+
+app.post("/api/firm-clients/:id/apply-accounting-setup", requireAuth, requireModule("firm-mgmt"), async (req, res) => {
+  try {
+    const user = req.user as any;
+    const clientId = Number(req.params.id);
+    const client = await getFirmClientForTenant(clientId, user.tenantId);
+    if (!client?.companyId) return res.status(404).json({ message: "ไม่พบลูกค้า" });
+
+    const chartTemplate = req.body.chartTemplate ?? client.chartTemplate ?? "none";
+    const businessType = req.body.businessType;
+    const seedFormulas = req.body.seedFormulas !== false;
+
+    if (chartTemplate && chartTemplate !== "none") {
+      await storage.updateFirmClient(clientId, { chartTemplate });
+    }
+
+    const result = await applyAccountingSetupForCompany(client.companyId, {
+      chartTemplate,
+      businessType,
+      seedFormulas,
+    });
+
+    res.json({
+      success: true,
+      companyId: client.companyId,
+      ...result,
+      message: result.messages.join(" · ") || "ตั้งค่าบัญชีเสร็จแล้ว",
+    });
+  } catch (err: any) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
+app.post("/api/firm-clients/bulk-accounting-setup", requireAuth, requireModule("firm-mgmt"), async (req, res) => {
+  try {
+    const user = req.user as any;
+    const clientIds: number[] = Array.isArray(req.body.clientIds) ? req.body.clientIds.map(Number) : [];
+    if (clientIds.length === 0) return res.status(400).json({ message: "กรุณาเลือกลูกค้า" });
+    if (clientIds.length > 100) return res.status(400).json({ message: "เลือกได้ไม่เกิน 100 รายการต่อครั้ง" });
+
+    const chartTemplate = req.body.chartTemplate ?? "standard";
+    const seedFormulas = req.body.seedFormulas !== false;
+    const onlyIncomplete = req.body.onlyIncomplete !== false;
+
+    const tenantClients = await db
+      .select({
+        id: firmClients.id,
+        companyId: firmClients.companyId,
+        name: firmClients.name,
+        chartTemplate: firmClients.chartTemplate,
+        businessType: firmClients.businessType,
+      })
+      .from(firmClients)
+      .innerJoin(companies, eq(firmClients.companyId, companies.id))
+      .where(and(eq(companies.tenantId, user.tenantId), inArray(firmClients.id, clientIds)));
+    const clientById = new Map(tenantClients.map((c) => [c.id, c]));
+
+    const results: any[] = [];
+    let ok = 0;
+    let skipped = 0;
+
+    for (const clientId of clientIds) {
+      const client = clientById.get(clientId);
+      if (!client?.companyId) {
+        results.push({ clientId, ok: false, message: "ไม่พบลูกค้าในองค์กรนี้" });
+        skipped++;
+        continue;
+      }
+
+      if (onlyIncomplete) {
+        const accRows = await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.companyId, client.companyId)).limit(1);
+        const frmRows = await db.select({ id: accountingFormulas.id })
+          .from(accountingFormulas)
+          .where(and(eq(accountingFormulas.companyId, client.companyId), eq(accountingFormulas.active, true)))
+          .limit(1);
+        if (accRows.length > 0 && frmRows.length > 0) {
+          results.push({ clientId, name: client.name, ok: true, skipped: true, message: "พร้อมบัญชีแล้ว" });
+          skipped++;
+          continue;
+        }
+      }
+
+      const biz = client.businessType || CHART_TO_BUSINESS_TYPE[chartTemplate] || "mixed";
+      try {
+        const applied = await applyAccountingSetupForCompany(client.companyId, {
+          chartTemplate,
+          businessType: biz,
+          seedFormulas,
+        });
+        if (chartTemplate && chartTemplate !== "none") {
+          await storage.updateFirmClient(clientId, { chartTemplate });
+        }
+        results.push({ clientId, name: client.name, ok: true, ...applied });
+        ok++;
+      } catch (e: any) {
+        results.push({ clientId, name: client.name, ok: false, message: e.message });
+        skipped++;
+      }
+    }
+
+    res.json({
+      success: true,
+      processed: clientIds.length,
+      succeeded: ok,
+      skipped,
+      results,
+      message: `ตั้งค่าบัญชีสำเร็จ ${ok} รายการ (ข้าม ${skipped})`,
+    });
+  } catch (err: any) {
     res.status(400).json({ message: err.message });
   }
 });
@@ -329,22 +475,42 @@ app.patch("/api/firm-clients/:id", requireAuth, requireModule("firm-mgmt"), asyn
 
     await Promise.all([wsrPromise, boardSyncPromise]);
   }
-  if (client.contactId) {
-    const syncFields: Record<string, any> = {};
-    if (clientData.name !== undefined) syncFields.name = clientData.name;
-    if (clientData.nameEn !== undefined) syncFields.nameEn = clientData.nameEn;
-    if (clientData.nameZh !== undefined) syncFields.nameZh = clientData.nameZh;
-    if (clientData.taxId !== undefined) syncFields.taxId = clientData.taxId;
-    if (clientData.branch !== undefined) syncFields.branch = clientData.branch;
-    if (clientData.address !== undefined) syncFields.address = clientData.address;
-    if (clientData.addressEn !== undefined) syncFields.addressEn = clientData.addressEn;
-    if (clientData.addressZh !== undefined) syncFields.addressZh = clientData.addressZh;
-    if (clientData.phone !== undefined) syncFields.phone = clientData.phone;
-    if (clientData.email !== undefined) syncFields.email = clientData.email;
-    if (clientData.contactPerson !== undefined) syncFields.contactPerson = clientData.contactPerson;
-    if (Object.keys(syncFields).length > 0) {
-      await db.update(contacts).set(syncFields).where(eq(contacts.id, client.contactId));
+  const user = req.user as any;
+  let contactId = client.contactId as number | null;
+  if (!contactId && user.tenantId && client.name) {
+    contactId = await ensureContactForFirmClient(user.tenantId, {
+      name: client.name,
+      nameEn: client.nameEn,
+      nameZh: client.nameZh,
+      taxId: client.taxId,
+      branch: client.branch,
+      address: client.address,
+      addressEn: client.addressEn,
+      addressZh: client.addressZh,
+      phone: client.phone,
+      email: client.email,
+      contactPerson: client.contactPerson,
+    });
+    if (contactId) {
+      await storage.updateFirmClient(clientId, { contactId });
+      client.contactId = contactId;
     }
+  }
+  if (contactId) {
+    const syncFields = pickFirmClientToContactFields({ ...client, ...clientData });
+    if (Object.keys(syncFields).length > 0) {
+      await syncFirmClientToContact(contactId, syncFields);
+    }
+  }
+  if (user.tenantId && client.name) {
+    await syncFirmClientToTenantBoards({
+      tenantId: user.tenantId,
+      firmClientId: clientId,
+      name: client.name,
+      taxId: client.taxId,
+      assignedTo: client.assignedTo,
+      createdByUserId: user.id,
+    });
   }
   res.json(client);
 });
@@ -383,7 +549,7 @@ app.post("/api/firm-clients/backfill-contacts", requireAuth, requireAdmin, async
         await db.update(firmClients).set({ contactId: existingContact.id }).where(eq(firmClients.id, fc.id));
         matched++;
       } else {
-        const contactCode = await storage.getNextContactCode(firmCompany.id);
+        const contactCode = await storage.getNextContactCode(firmCompany.id, "customer");
         const [newContact] = await db.insert(contacts).values({
           companyId: firmCompany.id,
           code: contactCode,
@@ -891,7 +1057,7 @@ app.post("/api/firm-clients/sync-contacts", requireAuth, requireAdmin, async (re
       for (let i = 1; i < fcIds.length; i++) {
         const fc = allFc.find(f => f.id === fcIds[i]);
         if (!fc) continue;
-        const contactCode = await storage.getNextContactCode(firmCompany.id);
+        const contactCode = await storage.getNextContactCode(firmCompany.id, "customer");
         const [newContact] = await db.insert(contacts).values({
           companyId: firmCompany.id,
           code: contactCode,
@@ -940,6 +1106,7 @@ app.post("/api/firm-clients/sync-contacts", requireAuth, requireAdmin, async (re
     const SYNC_BATCH = 20;
     for (let i = 0; i < toCreate.length; i += SYNC_BATCH) {
       const batch = toCreate.slice(i, i + SYNC_BATCH);
+      let batchFcRows: (typeof firmClients.$inferSelect)[] = [];
       await db.transaction(async (tx) => {
         const newCompanies = await tx.insert(companies).values(
           batch.map(c => ({
@@ -994,12 +1161,22 @@ app.post("/api/firm-clients/sync-contacts", requireAuth, requireAdmin, async (re
           email: contact.email || null,
           contactPerson: contact.contactPerson || null,
         }));
-        await tx.insert(firmClients).values(fcValues);
+        batchFcRows = await tx.insert(firmClients).values(fcValues).returning();
         createdCount += batch.length;
       }).catch((e) => {
         console.error(`[sync-contacts] batch error at ${i}:`, e.message);
         skippedCount += batch.length;
       });
+      for (const fc of batchFcRows) {
+        await syncFirmClientToTenantBoards({
+          tenantId: user.tenantId,
+          firmClientId: fc.id,
+          name: fc.name,
+          taxId: fc.taxId,
+          assignedTo: fc.assignedTo,
+          createdByUserId: user.id,
+        });
+      }
     }
 
     // Step 3: Link firm_clients that have no contactId to matching contacts by name
@@ -1013,6 +1190,14 @@ app.post("/api/firm-clients/sync-contacts", requireAuth, requireAdmin, async (re
       if (match) {
         await db.update(firmClients).set({ contactId: match.id }).where(eq(firmClients.id, fc.id));
         linkedCount++;
+        await syncFirmClientToTenantBoards({
+          tenantId: user.tenantId,
+          firmClientId: fc.id,
+          name: fc.name,
+          taxId: fc.taxId,
+          assignedTo: fc.assignedTo,
+          createdByUserId: user.id,
+        });
       }
     }
 
@@ -1081,23 +1266,29 @@ app.put("/api/firm-clients/:id/team", requireAuth, requireModule("firm-mgmt"), a
 
 app.get("/api/firm-clients/import/template", async (_req, res) => {
   const wb = XLSX.utils.book_new();
-  const headers = [
-    "ชื่อบริษัท (ไทย)*", "ชื่อบริษัท (อังกฤษ)", "ชื่อบริษัท (จีน)",
-    "สาขา (ไทย)", "สาขา (อังกฤษ)", "สาขา (จีน)",
-    "ชื่อผู้ประกอบการ (ไทย)", "ชื่อผู้ประกอบการ (อังกฤษ)", "ชื่อผู้ประกอบการ (จีน)",
-    "เลขประจำตัวผู้เสียภาษี", "ผู้ติดต่อ", "เบอร์โทร", "แฟกซ์", "อีเมล", "เว็บไซต์",
-    "ที่อยู่ (ไทย)", "ที่อยู่ (อังกฤษ)", "ที่อยู่ (จีน)",
-    "ผังบัญชี (standard/ecommerce/service/trading/none)", "จำนวนใบกำกับ/เดือน", "ค่าบริการ (บาท/เดือน)", "หัก ณ ที่จ่าย (%)", "หมายเหตุ",
-  ];
-  const sample = [
-    "บริษัท ตัวอย่าง จำกัด", "Example Co., Ltd.", "", "สำนักงานใหญ่", "Head Office", "",
-    "นายทดสอบ ตัวอย่าง", "", "", "0105500000001", "คุณสมชาย", "021234567", "", "test@example.com", "www.example.com",
-    "123 ถนนตัวอย่าง แขวงตัวอย่าง เขตตัวอย่าง กรุงเทพมหานคร 10110", "", "",
-    "standard", "50", "3000", "3", "",
-  ];
-  const ws = XLSX.utils.aoa_to_sheet([headers, sample]);
-  ws["!cols"] = headers.map((h) => ({ wch: Math.max(h.length * 1.5, 18) }));
-  XLSX.utils.book_append_sheet(wb, ws, "ลูกค้า");
+  const dataWs = XLSX.utils.aoa_to_sheet([
+    [...FIRM_IMPORT_HEADERS],
+    [...FIRM_IMPORT_SAMPLE_ROW],
+  ]);
+  dataWs["!cols"] = FIRM_IMPORT_HEADERS.map((h) => ({ wch: Math.max(h.length * 1.2, 16) }));
+  XLSX.utils.book_append_sheet(wb, dataWs, "ลูกค้า");
+
+  const guideHeaders = ["รหัสใน Excel", "ความหมาย", "หมายเหตุ"];
+  const guideRows = FIRM_CHART_TEMPLATE_GUIDE.map((g) => [g.code, g.label, g.note]);
+  const guideWs = XLSX.utils.aoa_to_sheet([
+    guideHeaders,
+    ...guideRows,
+    [],
+    ["ขั้นตอนแนะนำ"],
+    ["1", "นำเข้าไฟล์ชีต「ลูกค้า」 — คอลัมน์แผนผังบัญชีใส่ none ได้ถ้าย้ายจากโปรแกรมเดิม"],
+    ["2", "ตั้งผังบัญชีทีหลัง: หน้าผังบัญชีของลูกค้า หรือเลือก template แล้วสร้างผัง"],
+    ["3", "ตั้งสูตรบัญชี: หน้าสูตรบันทึกบัญชี หรือ seed ตามประเภทธุรกิจ"],
+    [],
+    ["หมายเหตุ", "การนำเข้าลูกค้า Excel ยังไม่สร้างผัง/สูตรอัตโนมัติ — ป้องกันข้อมูลผิดชุดและ timeout"],
+  ]);
+  guideWs["!cols"] = [{ wch: 22 }, { wch: 28 }, { wch: 56 }];
+  XLSX.utils.book_append_sheet(wb, guideWs, "คู่มือ");
+
   const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
   res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
   res.setHeader("Content-Disposition", 'attachment; filename="firm_clients_import_template.xlsx"');
@@ -1105,21 +1296,9 @@ app.get("/api/firm-clients/import/template", async (_req, res) => {
 });
 
 const uploadFirmClients = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
-const FIRM_IMPORT_COL_MAP: Record<string, string> = {
-  "ชื่อบริษัท (ไทย)*": "name", "ชื่อบริษัท (อังกฤษ)": "nameEn", "ชื่อบริษัท (จีน)": "nameZh",
-  "สาขา (ไทย)": "branch", "สาขา (อังกฤษ)": "branchEn", "สาขา (จีน)": "branchZh",
-  "ชื่อผู้ประกอบการ (ไทย)": "ownerName", "ชื่อผู้ประกอบการ (อังกฤษ)": "ownerNameEn", "ชื่อผู้ประกอบการ (จีน)": "ownerNameZh",
-  "เลขประจำตัวผู้เสียภาษี": "taxId", "ผู้ติดต่อ": "contactPerson", "เบอร์โทร": "phone",
-  "แฟกซ์": "fax", "อีเมล": "email", "เว็บไซต์": "website",
-  "ที่อยู่ (ไทย)": "address", "ที่อยู่ (อังกฤษ)": "addressEn", "ที่อยู่ (จีน)": "addressZh",
-  "ผังบัญชี (standard/ecommerce/service/trading/none)": "chartTemplate",
-  "จำนวนใบกำกับ/เดือน": "invoiceCount", "ค่าบริการ (บาท/เดือน)": "serviceFee",
-  "หัก ณ ที่จ่าย (%)": "whtRate", "หมายเหตุ": "notes",
-};
 
 async function createFirmClientFromRow(mapped: any, user: any, firmCompanyId: number) {
-  const template = ["standard", "ecommerce", "service", "trading", "restaurant", "gas_station", "accounting_firm", "none"].includes(mapped.chartTemplate)
-    ? mapped.chartTemplate : "none";
+  const template = normalizeFirmChartTemplate(mapped.chartTemplate);
   const businessType = CHART_TO_BUSINESS_TYPE[template] || "mixed";
 
   await db.transaction(async (tx) => {
@@ -1290,22 +1469,20 @@ app.post("/api/firm-clients/import", requireAuth, requireModule("firm-mgmt"), up
     for (let b = 0; b < toCreateRows.length; b += IMPORT_BATCH) {
       const batch = toCreateRows.slice(b, b + IMPORT_BATCH);
       try {
+        let importedFcRows: (typeof firmClients.$inferSelect)[] = [];
         await db.transaction(async (tx) => {
           const newCompanies = await tx.insert(companies).values(
             batch.map(({ mapped }) => ({
               name: mapped.name, nameEn: mapped.nameEn || null, nameZh: mapped.nameZh || null,
               taxId: mapped.taxId || null, address: mapped.address || null, addressEn: mapped.addressEn || null,
               addressZh: mapped.addressZh || null, phone: mapped.phone || null, industry: null, active: true,
-              businessType: CHART_TO_BUSINESS_TYPE[
-                ["standard", "ecommerce", "service", "trading", "restaurant", "gas_station", "accounting_firm", "none"].includes(mapped.chartTemplate) ? mapped.chartTemplate : "none"
-              ] || "mixed",
+              businessType: CHART_TO_BUSINESS_TYPE[normalizeFirmChartTemplate(mapped.chartTemplate)] || "mixed",
               tenantId: user.tenantId || null,
             }))
           ).returning();
 
           const fcValues = batch.map(({ mapped }, idx) => {
-            const template = ["standard", "ecommerce", "service", "trading", "restaurant", "gas_station", "accounting_firm", "none"].includes(mapped.chartTemplate)
-              ? mapped.chartTemplate : "none";
+            const template = normalizeFirmChartTemplate(mapped.chartTemplate);
             return {
               name: mapped.name, nameEn: mapped.nameEn || null, nameZh: mapped.nameZh || null,
               branch: mapped.branch || "สำนักงานใหญ่", branchEn: mapped.branchEn || null, branchZh: mapped.branchZh || null,
@@ -1319,6 +1496,7 @@ app.post("/api/firm-clients/import", requireAuth, requireModule("firm-mgmt"), up
             };
           });
           const newFcRows = await tx.insert(firmClients).values(fcValues).returning();
+          importedFcRows = newFcRows;
 
           const existingContacts = await tx.select({ id: contacts.id, name: contacts.name }).from(contacts)
             .where(eq(contacts.companyId, firmCompanyId));
@@ -1357,6 +1535,17 @@ app.post("/api/firm-clients/import", requireAuth, requireModule("firm-mgmt"), up
             }
           }
         });
+        for (const fc of importedFcRows) {
+          const mapped = batch.find((b) => b.mapped.name === fc.name)?.mapped;
+          await syncFirmClientToTenantBoards({
+            tenantId: user.tenantId,
+            firmClientId: fc.id,
+            name: fc.name,
+            taxId: mapped?.taxId ?? fc.taxId,
+            assignedTo: fc.assignedTo,
+            createdByUserId: user.id,
+          });
+        }
         imported += batch.length;
         console.log(`[firm-import] Batch ${b / IMPORT_BATCH + 1} OK: ${batch.length} rows`);
       } catch (err: any) {
@@ -1374,7 +1563,7 @@ app.post("/api/firm-clients/import", requireAuth, requireModule("firm-mgmt"), up
     if (skipped.length > 0) parts.push(`ข้าม ${skipped.length}`);
     if (deletedCount > 0) parts.push(`ลบเก่า ${deletedCount}`);
     if (errors.length > 0) parts.push(`ผิดพลาด ${errors.length}`);
-    const message = `นำเข้าสำเร็จ (${parts.join(", ")}) จากทั้งหมด ${rows.length} แถว`;
+    const message = `นำเข้าสำเร็จ (${parts.join(", ")}) จากทั้งหมด ${rows.length} แถว — ยังไม่สร้างผังบัญชี/สูตร (ตั้งทีหลังจากหน้าลูกค้าหรือผังบัญชี)`;
 
     await db.insert(firmClientImportLogs).values({
       tenantId: user.tenantId, userId: user.id, userName: user.username || user.username,

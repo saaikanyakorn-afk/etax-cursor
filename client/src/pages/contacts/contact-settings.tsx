@@ -11,12 +11,18 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "@/lib/company-context";
 import { useToast } from "@/hooks/use-toast";
 
+function sampleCode(prefix: string, digits: number) {
+  return prefix + String(1).padStart(digits, "0");
+}
+
 export default function ContactSettings() {
   const { selectedCompanyId } = useCompany();
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [autoCode, setAutoCode] = useState(true);
   const [codePrefix, setCodePrefix] = useState("C");
+  const [vendorCodePrefix, setVendorCodePrefix] = useState("V");
+  const [bothCodePrefix, setBothCodePrefix] = useState("B");
   const [codeDigits, setCodeDigits] = useState("4");
   const [defaultType, setDefaultType] = useState("customer");
   const [defaultCredit, setDefaultCredit] = useState("30");
@@ -34,6 +40,8 @@ export default function ContactSettings() {
     if (settings) {
       setAutoCode(settings.autoCode ?? true);
       setCodePrefix(settings.codePrefix ?? "C");
+      setVendorCodePrefix(settings.vendorCodePrefix ?? "V");
+      setBothCodePrefix(settings.bothCodePrefix ?? "B");
       setCodeDigits(String(settings.codeDigits ?? 4));
       setDefaultType(settings.defaultType ?? "customer");
       setDefaultCredit(String(settings.defaultCreditDays ?? 30));
@@ -50,6 +58,8 @@ export default function ContactSettings() {
           companyId: selectedCompanyId,
           autoCode,
           codePrefix,
+          vendorCodePrefix,
+          bothCodePrefix,
           codeDigits: Number(codeDigits),
           defaultType,
           defaultCreditDays: Number(defaultCredit),
@@ -67,13 +77,15 @@ export default function ContactSettings() {
     },
   });
 
+  const digits = Number(codeDigits) || 4;
+
   return (
     <Layout>
       <div className="space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Settings className="h-5 w-5 text-primary" />
-            <h1 data-testid="text-page-title" className="text-xl font-heading font-bold">ตั้งค่าประวัติ</h1>
+            <h1 data-testid="text-page-title" className="text-xl font-heading font-bold">ตั้งค่าประวัติคู่ค้า</h1>
           </div>
           <Button data-testid="button-save" className="gap-2" onClick={() => saveMutation.mutate()} disabled={saveMutation.isPending}>
             <Save className="h-4 w-4" /> บันทึก
@@ -84,7 +96,9 @@ export default function ContactSettings() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">รหัสคู่ค้าอัตโนมัติ</CardTitle>
-              <CardDescription>ตั้งค่าการสร้างรหัสคู่ค้าอัตโนมัติเมื่อเพิ่มคู่ค้าใหม่</CardDescription>
+              <CardDescription>
+                แยกเลขรันอิสระตามประเภท — ลูกค้า ผู้ขาย และทั้งสองอย่างไม่ปนกัน
+              </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="flex items-center justify-between">
@@ -93,9 +107,22 @@ export default function ContactSettings() {
               </div>
               {autoCode && (
                 <>
-                  <div>
-                    <Label>คำนำหน้ารหัส</Label>
-                    <Input data-testid="input-code-prefix" value={codePrefix} onChange={e => setCodePrefix(e.target.value)} placeholder="C" />
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <Label>ลูกค้า (ผู้ซื้อ)</Label>
+                      <Input data-testid="input-code-prefix-customer" value={codePrefix} onChange={e => setCodePrefix(e.target.value)} placeholder="C" />
+                      <p className="text-xs text-muted-foreground mt-1">เช่น {sampleCode(codePrefix || "C", digits)}</p>
+                    </div>
+                    <div>
+                      <Label>ผู้ขาย</Label>
+                      <Input data-testid="input-code-prefix-vendor" value={vendorCodePrefix} onChange={e => setVendorCodePrefix(e.target.value)} placeholder="V" />
+                      <p className="text-xs text-muted-foreground mt-1">เช่น {sampleCode(vendorCodePrefix || "V", digits)}</p>
+                    </div>
+                    <div>
+                      <Label>ลูกค้าและผู้ขาย</Label>
+                      <Input data-testid="input-code-prefix-both" value={bothCodePrefix} onChange={e => setBothCodePrefix(e.target.value)} placeholder="B" />
+                      <p className="text-xs text-muted-foreground mt-1">เช่น {sampleCode(bothCodePrefix || "B", digits)}</p>
+                    </div>
                   </div>
                   <div>
                     <Label>จำนวนหลักตัวเลข</Label>
@@ -109,9 +136,6 @@ export default function ContactSettings() {
                         <SelectItem value="5">5 หลัก (C00001)</SelectItem>
                       </SelectContent>
                     </Select>
-                  </div>
-                  <div className="text-sm text-muted-foreground">
-                    ตัวอย่าง: {codePrefix}{String(1).padStart(Number(codeDigits), "0")}
                   </div>
                 </>
               )}

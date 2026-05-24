@@ -77,6 +77,7 @@ export default function InventoryList(props: { Wrapper?: React.ComponentType<{ c
       return r.json();
     },
     enabled: !!selectedCompanyId,
+    refetchOnMount: "always",
   });
 
   const { data: stockByWarehouse = {} } = useQuery<Record<number, { warehouseName: string; qty: number }[]>>({
@@ -87,6 +88,7 @@ export default function InventoryList(props: { Wrapper?: React.ComponentType<{ c
       return r.json();
     },
     enabled: !!selectedCompanyId,
+    refetchOnMount: "always",
   });
 
   const deactivateMutation = useMutation({

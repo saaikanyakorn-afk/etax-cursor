@@ -1,32 +1,31 @@
-# Push local work → etax-cursor
+# Pending: mirror replit.dev → etax-cursor (Option A)
 
 **Decision:** พี่ช้าง — 2026-05-22  
-**Target:** https://github.com/saaikanyakorn-afk/etax-cursor
+**Status:** 🟡 **GO authorized 2026-05-22** — clone verified; **push needs GitHub login on this PC** (see below).
 
-## Repos
+## Plan (Option A)
 
-| Repo | Contents |
-|------|----------|
-| **etax-cursor** | **Our machine work** (modular instance, guards, tax-id lookup) |
-| **etaxcenter-cursor** | Replit latest mirror (`993468a0`) — separate |
+Copy GitHub `saaikanyakorn-afk/replit.dev` → `saaikanyakorn-afk/etax-cursor` (empty repo today).
 
-## Local status
+**Does not include** local `dev.etaxerp` modular work — that remains a separate merge later if needed.
 
-- **Commit ready:** `274df34a` on `main`
-- **Push from this agent:** blocked (no GitHub credentials on PC)
+## Latest source (verified)
 
-## Push (พี่ช้าง — PowerShell)
+- **replit.dev `main`:** `993468a0` — `[dev-sync-2026-05-22] smtp-test.php`
+
+## Push (พี่ช้าง / IT — this PC has no GitHub credentials)
 
 ```powershell
-cd C:\Users\saai\projects\dev.etaxerp
-$u = "saaikanyakorn-afk"
-$t = (Read-Host "Paste token").Trim()
-git -c credential.helper= push -u "https://x-access-token:${t}@github.com/saaikanyakorn-afk/etax-cursor.git" main
+cd C:\Users\saai\projects\dev.etaxerp\script
+.\mirror-replit-to-etax-cursor.ps1
 ```
 
-Verify: https://github.com/saaikanyakorn-afk/etax-cursor — branch `main`, commit `274df34a`.
+Or sign in to GitHub Desktop / `gh auth login` first, then run.
+
+**2026-05-22 attempt:** clone OK; `git push` failed (HTTPS dialog cancelled; SSH host key not set up).
 
 ## Agents
 
-- Do not push without พี่ช้าง authorization.
-- Do not overwrite our work with `etaxcenter-cursor` wholesale (see `MERGE-POLICY-OURS-FIRST.md`).
+- **Do not** push or mirror until พี่ช้าง orders in chat.
+- **Do not** install software as part of this step.
+- After mirror, notify พี่ช้าง; do not tell พี่ทราย it is production-ready without his test sign-off.

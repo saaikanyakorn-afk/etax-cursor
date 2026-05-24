@@ -557,6 +557,48 @@ fieldset > .border > table tr {
 fieldset > .border {
   border-color: #64748b;
 }
+
+/* ตารางรายการเอกสาร — มูลค่าก่อนภาษี + ปุ่มแถว */
+.doc-items-table > table {
+  table-layout: fixed;
+  min-width: 880px;
+}
+.doc-items-table thead th.doc-col-total,
+.doc-items-table tbody td.doc-col-total,
+.doc-items-table thead th:nth-last-child(2),
+.doc-items-table tbody td:nth-last-child(2) {
+  min-width: 6.75rem;
+  width: 6.75rem;
+  white-space: nowrap;
+}
+.doc-items-table thead th.doc-col-total,
+.doc-items-table thead th:nth-last-child(2) {
+  text-align: right;
+}
+.doc-items-table thead th.doc-col-actions,
+.doc-items-table tbody td.doc-col-actions,
+.doc-items-table thead th:nth-last-child(1),
+.doc-items-table tbody td:nth-last-child(1) {
+  width: 3.25rem;
+  min-width: 3.25rem;
+  max-width: 3.25rem;
+  padding-left: 0.125rem;
+  padding-right: 0.125rem;
+  vertical-align: top;
+}
+.doc-items-table .doc-line-actions {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 0.125rem;
+}
+.doc-items-table thead th.doc-col-price .h-7 {
+  font-size: 0.65rem;
+  line-height: 1.1;
+  padding-left: 0.25rem;
+  padding-right: 0.25rem;
+  white-space: nowrap;
+}
 fieldset > .border > table td.border-r,
 fieldset > .border > table th.border-r {
   border-right-color: #64748b;
@@ -648,7 +690,7 @@ fieldset > .border > table th.border-r {
     width: 100%;
   }
   .doc-items-table > table {
-    min-width: 720px !important;
+    min-width: 880px !important;
   }
 
   main input::placeholder,

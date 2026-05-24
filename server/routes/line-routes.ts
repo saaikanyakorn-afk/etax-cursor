@@ -2,7 +2,7 @@ import type { Express, Request, Response } from "express";
 import { db } from "../db";
 import { ecomDb } from "../ecom-db";
 import { storage } from "../storage";
-import { eq, desc, and, isNull, isNotNull, asc, inArray, count , sql } from "drizzle-orm";
+import { eq, desc, and, or, isNull, isNotNull, asc, inArray, count , sql } from "drizzle-orm";
 import { companies, employees, firmClients, users, tenants, platformChatThreads, otRecords, lineRecipients, lineDocuments, lineGroupMappings, lineDocClassifyRules, invoices, taxInvoices, receipts, quotations } from "@shared/schema";
 import { requireAuth, requireSuperAdmin, checkDocOwnership } from "../route-middleware";
 import path from "path";
@@ -810,7 +810,8 @@ app.get("/api/line-documents/groups/pending", requireAuth, async (req, res) => {
 app.post("/api/line-documents/groups/:id/claim", requireAuth, async (req, res) => {
   try {
     const user = req.user as any;
-    const { firmClientId } = req.body;
+    const { firmClientId, companyId: bodyCompanyId } = req.body;
+    const resolvedCompanyId = bodyCompanyId ? Number(bodyCompanyId) : (user.companyId || null);
     const [mapping] = await db.select().from(lineGroupMappings).where(
       and(eq(lineGroupMappings.id, Number(req.params.id)), isNull(lineGroupMappings.tenantId))
     );
@@ -819,10 +820,14 @@ app.post("/api/line-documents/groups/:id/claim", requireAuth, async (req, res) =
       const [fc] = await db.select().from(firmClients).where(eq(firmClients.id, Number(firmClientId)));
       if (!fc) return res.status(404).json({ message: "ไม่พบลูกค้า" });
     }
+    if (resolvedCompanyId) {
+      const [co] = await db.select().from(companies).where(and(eq(companies.id, resolvedCompanyId), eq(companies.tenantId, user.tenantId)));
+      if (!co) return res.status(403).json({ message: "บริษัทไม่ถูกต้อง" });
+    }
     const [updated] = await db.update(lineGroupMappings)
       .set({
         tenantId: user.tenantId,
-        companyId: user.companyId || null,
+        companyId: resolvedCompanyId,
         firmClientId: firmClientId ? Number(firmClientId) : null,
         active: true,
       })
@@ -839,12 +844,15 @@ app.post("/api/line-documents/groups", requireAuth, async (req, res) => {
     const user = req.user as any;
     const { lineGroupId, groupName, firmClientId, companyId, defaultDocumentType } = req.body;
     if (!lineGroupId) return res.status(400).json({ message: "กรุณาระบุ LINE Group ID" });
+    const resolvedCompanyId = companyId ? Number(companyId) : (user.companyId || null);
     if (firmClientId) {
-      const [fc] = await db.select().from(firmClients).where(and(eq(firmClients.id, Number(firmClientId)), eq(firmClients.companyId, user.companyId || 0)));
+      const fcConditions = [eq(firmClients.id, Number(firmClientId))];
+      if (resolvedCompanyId) fcConditions.push(eq(firmClients.companyId, resolvedCompanyId));
+      const [fc] = await db.select().from(firmClients).where(and(...fcConditions));
       if (!fc) return res.status(403).json({ message: "ลูกค้าไม่ถูกต้อง" });
     }
-    if (companyId) {
-      const [co] = await db.select().from(companies).where(and(eq(companies.id, Number(companyId)), eq(companies.tenantId, user.tenantId)));
+    if (resolvedCompanyId) {
+      const [co] = await db.select().from(companies).where(and(eq(companies.id, resolvedCompanyId), eq(companies.tenantId, user.tenantId)));
       if (!co) return res.status(403).json({ message: "บริษัทไม่ถูกต้อง" });
     }
     const validDocTypes = ["auto", "receipt", "invoice", "expense", "quotation", "other"];
@@ -853,7 +861,7 @@ app.post("/api/line-documents/groups", requireAuth, async (req, res) => {
     if (existing) return res.status(409).json({ message: "กลุ่มนี้ถูกเชื่อมโยงแล้ว" });
     const mapping = await storage.createLineGroupMapping({
       tenantId: user.tenantId,
-      companyId: companyId ? Number(companyId) : (user.companyId || null),
+      companyId: resolvedCompanyId,
       firmClientId: firmClientId ? Number(firmClientId) : null,
       lineGroupId,
       groupName: groupName || null,
@@ -1016,12 +1024,11 @@ app.get("/api/line-documents/unread-count", requireAuth, async (req, res) => {
     if (!companyId) return res.json({ unreadCount: 0 });
     const clientIds = await db.select({ id: firmClients.id }).from(firmClients).where(eq(firmClients.companyId, companyId));
     const cids = clientIds.map(c => c.id);
-    if (cids.length === 0) {
-      console.log(`[unread-count] companyId=${companyId} → no firmClients found`);
-      return res.json({ unreadCount: 0 });
-    }
+    const unreadParts = [];
+    if (cids.length > 0) unreadParts.push(inArray(lineDocuments.firmClientId, cids));
+    unreadParts.push(and(eq(lineDocuments.companyId, companyId), isNull(lineDocuments.firmClientId)));
     const result = await db.select({ count: sql<number>`count(*)` }).from(lineDocuments)
-      .where(and(eq(lineDocuments.tenantId, user.tenantId), isNull(lineDocuments.readAt), inArray(lineDocuments.firmClientId, cids)));
+      .where(and(eq(lineDocuments.tenantId, user.tenantId), isNull(lineDocuments.readAt), or(...unreadParts)!));
     console.log(`[unread-count] companyId=${companyId} firmClientIds=[${cids}] unread=${result[0]?.count}`);
     res.json({ unreadCount: Number(result[0]?.count ?? 0) });
   } catch (err: any) {

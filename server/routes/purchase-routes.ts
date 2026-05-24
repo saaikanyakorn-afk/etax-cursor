@@ -7,6 +7,7 @@ import { purchaseRequests, purchaseRequestItems, bidComparisons, bidComparisonIt
 import { expenseDailyBatches, pdfImportTemplates } from "@shared/schema-extra";
 import { requireAuth, requireModule, requireRole, checkDocOwnership } from "../route-middleware";
 import { getNextDocNo, validateDocNo, createAutoJournalEntry, resolvePaymentMethodAccountCode, getNextJournalEntryNo, checkDocumentLimit, deleteStockMovementsForDoc, deleteJournalEntriesForDoc, logActivity, upsertWarehouseStockLevel, getInventoryTriggers, isCreditPaymentStored } from "../route-helpers";
+import { applyWarehouseIdsAfterInsert, attachWarehouseIdsToRows, resolveLineWarehouseId } from "../warehouse-line-items";
 import { parsePagination, paginatedResponse } from "./pagination";
 import { invalidateCompanyReports } from "./report-cache";
 import { recalcBundleStock, recalcBomStock } from "../inventory-recalc";
@@ -15,6 +16,14 @@ import { INVOICE_PREFIX_MAP } from "../utils/pdf-invoice-parser";
 import { DEFAULT_FORMULAS } from "@shared/accounting-formulas";
 import multer from "multer";
 import crypto from "crypto";
+import {
+  docImportUpload,
+  parseSpreadsheetFile,
+  parseDateBE as parseImportDateBE,
+  buildImportItems,
+  computeImportVat,
+  matchVendor,
+} from "../utils/doc-spreadsheet-import";
 // ═══════════════════════════════════════════════════════════════════════
 // ⚠️ AI DEPENDENCY — OpenAI SDK (used by /api/pdf-import/extract)
 // This client is used for PDF/image reading via GPT-4o Vision.
@@ -43,7 +52,7 @@ const geminiAi = process.env.AI_INTEGRATIONS_GEMINI_API_KEY
 
 async function fetchPurchaseInvoiceItems(purchaseInvoiceId: number): Promise<any[]> {
   const r = await db.execute(sql`SELECT *, warehouse_id AS "warehouseId" FROM purchase_invoice_items WHERE purchase_invoice_id = ${purchaseInvoiceId} ORDER BY id`);
-  return r.rows as any[];
+  return attachWarehouseIdsToRows(r.rows as any[], r.rows as any[]);
 }
 
 export function registerPurchaseRoutes(app: Express) {
@@ -628,7 +637,7 @@ export function registerPurchaseRoutes(app: Express) {
               or(eq(contacts.type, "vendor"), eq(contacts.type, "both"))
             )).limit(1);
           if (!existingContact) {
-            const nextCode = await storage.getNextContactCode(companyId);
+            const nextCode = await storage.getNextContactCode(companyId, "vendor");
             const [newContact] = await db.insert(contacts).values({
               companyId, code: nextCode, name: result.vendorName, type: "vendor",
               taxId: result.vendorTaxId || null, address: result.vendorAddress || null, branch: result.branch || null,
@@ -940,9 +949,9 @@ export function registerPurchaseRoutes(app: Express) {
               accountCode: item.accountCode || null,
               accountName: item.accountName || null,
             }).returning({ id: purchaseInvoiceItems.id });
-            // warehouse_id: column not in schema.ts, patch via raw SQL
-            if (item.warehouseId) {
-              await tx.execute(sql`UPDATE purchase_invoice_items SET warehouse_id = ${Number(item.warehouseId)} WHERE id = ${insertedPI[0].id}`);
+            const whId = resolveLineWarehouseId(item);
+            if (whId && insertedPI[0]?.id) {
+              await applyWarehouseIdsAfterInsert(tx, "purchase_invoice_items", [insertedPI[0]], [{ warehouseId: whId }]);
             }
           }
         }
@@ -967,7 +976,7 @@ export function registerPurchaseRoutes(app: Express) {
               or(eq(contacts.type, "vendor"), eq(contacts.type, "both"))
             )).limit(1);
           if (!existing) {
-            const nextCode = await storage.getNextContactCode(companyId);
+            const nextCode = await storage.getNextContactCode(companyId, "vendor");
             console.log("[PI] Creating new contact:", { code: nextCode, name: result.vendorName, type: "vendor" });
             const [newContact] = await db.insert(contacts).values({
               companyId,
@@ -1089,15 +1098,19 @@ export function registerPurchaseRoutes(app: Express) {
       try {
         const [piCompany] = await db.select({ stockEntrySource: companies.stockEntrySource }).from(companies).where(eq(companies.id, companyId));
         if (piCompany?.stockEntrySource === "purchase_invoice") {
-          for (const item of savedItems) {
+          const piCreateTriggers = await getInventoryTriggers(companyId);
+          for (let i = 0; i < savedItems.length; i++) {
+            const item = savedItems[i];
             if (!item.productId) continue;
             const qty = parseFloat(item.qty || "1") || 0;
             if (qty <= 0) continue;
             const uc = parseFloat(item.unitPrice || "0") || 0;
             const tc = qty * uc;
+            const whId = resolveLineWarehouseId(item, items?.[i]);
             await db.insert(stockMovements).values({
               companyId,
               productId: item.productId,
+              warehouseId: whId || null,
               movementType: "goods_in",
               quantity: String(qty),
               unitCost: String(uc),
@@ -1113,9 +1126,8 @@ export function registerPurchaseRoutes(app: Express) {
             } else {
               await db.insert(productStock).values({ companyId, productId: item.productId, quantity: String(qty) });
             }
-            const piCreateTriggers = await getInventoryTriggers(companyId);
-            if ((item as any).warehouseId && piCreateTriggers.purchase_invoice_stock) {
-              await upsertWarehouseStockLevel(companyId, item.productId, Number((item as any).warehouseId), qty);
+            if (whId && piCreateTriggers.purchase_invoice_stock) {
+              await upsertWarehouseStockLevel(companyId, item.productId, whId, qty);
             }
           }
           await recalcBundleStock(companyId);
@@ -1183,7 +1195,7 @@ export function registerPurchaseRoutes(app: Express) {
             const rawDiscount = String(item.discount || "0");
             const isPercent = rawDiscount.includes("%");
             const discountNum = parseFloat(rawDiscount.replace("%", "")) || 0;
-            await tx.insert(purchaseInvoiceItems).values({
+            const insertedPI = await tx.insert(purchaseInvoiceItems).values({
               purchaseInvoiceId: existing.id,
               productId: item.productId ? Number(item.productId) : null,
               productCode: item.productCode || null,
@@ -1198,7 +1210,11 @@ export function registerPurchaseRoutes(app: Express) {
               vatType: item.vatType || "vat7",
               accountCode: item.accountCode || null,
               accountName: item.accountName || null,
-            });
+            }).returning({ id: purchaseInvoiceItems.id });
+            const whId = resolveLineWarehouseId(item);
+            if (whId && insertedPI[0]?.id) {
+              await applyWarehouseIdsAfterInsert(tx, "purchase_invoice_items", [insertedPI[0]], [{ warehouseId: whId }]);
+            }
           }
           for (const item of items) {
             if (item.productId && Number(item.unitPrice) > 0) {
@@ -1221,7 +1237,7 @@ export function registerPurchaseRoutes(app: Express) {
               or(eq(contacts.type, "vendor"), eq(contacts.type, "both"))
             )).limit(1);
           if (!existingContact) {
-            const nextCode = await storage.getNextContactCode(updated.companyId);
+            const nextCode = await storage.getNextContactCode(updated.companyId, "vendor");
             const [newContact] = await db.insert(contacts).values({
               companyId: updated.companyId,
               code: nextCode,
@@ -1349,15 +1365,18 @@ export function registerPurchaseRoutes(app: Express) {
               }
             }
             await deleteStockMovementsForDoc(db, "purchase_invoice", existing.id);
-            for (const item of savedItems) {
+            for (let i = 0; i < savedItems.length; i++) {
+              const item = savedItems[i];
               if (!item.productId) continue;
               const qty = parseFloat(item.qty || "1") || 0;
               if (qty <= 0) continue;
               const uc = parseFloat(item.unitPrice || "0") || 0;
               const tc = qty * uc;
+              const whId = resolveLineWarehouseId(item, items?.[i]);
               await db.insert(stockMovements).values({
                 companyId: existing.companyId,
                 productId: item.productId,
+                warehouseId: whId || null,
                 movementType: "goods_in",
                 quantity: String(qty),
                 unitCost: String(uc),
@@ -1373,8 +1392,8 @@ export function registerPurchaseRoutes(app: Express) {
               } else {
                 await db.insert(productStock).values({ companyId: existing.companyId, productId: item.productId, quantity: String(qty) });
               }
-              if ((item as any).warehouseId && piUpdateTriggers.purchase_invoice_stock) {
-                await upsertWarehouseStockLevel(existing.companyId, item.productId, Number((item as any).warehouseId), qty);
+              if (whId && piUpdateTriggers.purchase_invoice_stock) {
+                await upsertWarehouseStockLevel(existing.companyId, item.productId, whId, qty);
               }
             }
             await recalcBundleStock(existing.companyId);
@@ -2832,7 +2851,7 @@ export function registerPurchaseRoutes(app: Express) {
                 }
                 if (!existingContact && shouldCreateContact) {
                   try {
-                    const nextCode = await storage.getNextContactCode(companyId);
+                    const nextCode = await storage.getNextContactCode(companyId, "vendor");
                     const [newContact] = await db.insert(contacts).values({
                       companyId,
                       code: nextCode,
@@ -4293,5 +4312,183 @@ export function registerPurchaseRoutes(app: Express) {
       res.status(500).json({ message: err.message });
     }
   });
+
+
+  const _pimpUpload = docImportUpload;
+  const _pimpParseFile = parseSpreadsheetFile;
+  const _pimpParseDateBE = parseImportDateBE;
+  const _pimpBuildItems = buildImportItems;
+  const _pimpComputeVat = computeImportVat;
+  const _pimpMatchVendor = matchVendor;
+
+  // ===================== PURCHASE ORDER IMPORT =====================
+  app.get("/api/purchase-orders/import/template", (_req, res) => {
+    const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕¬α╣êα╕çα╕éα╕¡α╕ç","α╕úα╕½α╕▒α╕¬α╕£α╕╣α╣ëα╕éα╕▓α╕ó","α╕èα╕╖α╣êα╕¡α╕£α╕╣α╣ëα╕éα╕▓α╕ó","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕£α╕╣α╣ëα╕éα╕▓α╕ó","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç"];
+    const sample1 = ["PO6801001","01/01/2568","15/01/2568","V0001","α╕Üα╕ê. α╕ïα╕▒α╕₧α╕₧α╕Ñα╕▓α╕óα╣Çα╕¡α╕¡α╕úα╣î α╕êα╕│α╕üα╕▒α╕ö","0105600000001","456 α╕û.α╕₧α╕úα╕░α╕úα╕▓α╕í 4 α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕½α╕íα╕▓α╕ó","02-987-6543","vendor@example.com","30","P001","α╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü A","","100","α╕üα╕┤α╣éα╕Ñα╕üα╕úα╕▒α╕í","500","0","vat7","0","excluded","",""];
+    const sample2 = ["PO6801001","","","","","","","","","","","","P002","α╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü B","","50","α╕üα╕┤α╣éα╕Ñα╕üα╕úα╕▒α╕í","300","0","vat7","","","",""];
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([headers, sample1, sample2]);
+    ws["!cols"] = headers.map(() => ({ wch: 16 }));
+    XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╕¬α╕▒α╣êα╕çα╕ïα╕╖α╣ëα╕¡");
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    res.setHeader("Content-Disposition", 'attachment; filename="template_purchase_orders.xlsx"');
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.send(buf);
+  });
+
+  app.post("/api/purchase-orders/import/preview", requireAuth, requireModule("purchases"), _pimpUpload.single("file"), async (req: any, res) => {
+    try {
+      if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+      const companyId = Number(req.body.companyId);
+      if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+      const rawRows = _pimpParseFile(req.file.buffer, req.file.originalname);
+      if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+      if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+      const [companyProducts, companyContacts, existingRows] = await Promise.all([
+        db.select().from(products).where(eq(products.companyId, companyId)),
+        db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+        db.select({ n: purchaseOrders.poNo }).from(purchaseOrders).where(eq(purchaseOrders.companyId, companyId)),
+      ]);
+      const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+      const existingNos = new Set(existingRows.map(e => e.n));
+      const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"poNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"poDate","α╕ºα╕▒α╕Öα╕¬α╣êα╕çα╕éα╕¡α╕ç":"deliveryDate","α╕úα╕½α╕▒α╕¬α╕£α╕╣α╣ëα╕éα╕▓α╕ó":"vendorCode","α╕èα╕╖α╣êα╕¡α╕£α╕╣α╣ëα╕éα╕▓α╕ó":"vendorName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"vendorTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕£α╕╣α╣ëα╕éα╕▓α╕ó":"vendorAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)":"creditDays","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó":"withholdingTax","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refDoc" };
+      const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+      const grouped = new Map<string, any[]>(); let ai = 0;
+      for (const row of mapped) { const k = row.poNo || `__auto_${++ai}`; if (!row.poNo) row.poNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+      const documents: any[] = [];
+      for (const [key, rows] of Array.from(grouped.entries())) {
+        const first = rows[0];
+        const poDate = _pimpParseDateBE(first.poDate), deliveryDate = _pimpParseDateBE(first.deliveryDate);
+        const errors: string[] = [];
+        if (!poDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+        if (!first.vendorName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕£α╕╣α╣ëα╕éα╕▓α╕ó");
+        const isDuplicate = !!(first.poNo && existingNos.has(first.poNo));
+        if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+        const vm = _pimpMatchVendor(first, companyContacts);
+        const { items, subtotal: rawSub } = _pimpBuildItems(rows, productCodeMap);
+        const priceMode = first.priceMode || "excluded", wht = parseFloat(first.withholdingTax) || 0;
+        const { vatAmount, subtotal, totalAmount } = _pimpComputeVat(items, rawSub, priceMode, wht);
+        documents.push({ key, poNo: first.poNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", poDate: poDate || "", deliveryDate: deliveryDate || "", vendorCode: first.vendorCode, vendorName: first.vendorName, vendorTaxId: first.vendorTaxId, vendorAddress: first.vendorAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, creditDays: parseInt(first.creditDays) || null, notes: first.notes, refDoc: first.refDoc, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, vendorId: vm?.id || null, vendorMatchName: vm ? (vm.name || vm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+      }
+      res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+    } catch (err: any) { res.status(500).json({ message: err.message }); }
+  });
+
+  app.post("/api/purchase-orders/import/create", requireAuth, requireModule("purchases"), async (req, res) => {
+    try {
+      if (!(await checkDocumentLimit(req, res))) return;
+      const user = req.user as any;
+      const { companyId, documents } = req.body;
+      if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+      const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+      for (const doc of documents) {
+        try {
+          if (doc.poNo && doc.poNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+            const dup = await db.select({ id: purchaseOrders.id }).from(purchaseOrders).where(and(eq(purchaseOrders.companyId, companyId), eq(purchaseOrders.poNo, doc.poNo)));
+            if (dup.length > 0) { skipped.push({ poNo: doc.poNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+          }
+          let poNo = doc.poNo;
+          if (!poNo || poNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") poNo = await getNextDocNo(companyId, "PO", purchaseOrders, purchaseOrders.poNo, purchaseOrders.companyId, doc.poDate);
+          const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+          if (!validItems.length) { errors.push({ poNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+          const result = await db.transaction(async (tx) => {
+            const [nd] = await tx.insert(purchaseOrders).values({ companyId, poNo, poDate: doc.poDate, deliveryDate: doc.deliveryDate || null, vendorId: doc.vendorId ? Number(doc.vendorId) : null, vendorCode: doc.vendorCode || null, vendorName: doc.vendorName, vendorAddress: doc.vendorAddress || null, vendorTaxId: doc.vendorTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, creditDays: doc.creditDays ? Number(doc.creditDays) : null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), withholdingTax: String(doc.withholdingTax || "0"), status: "draft", priceMode: doc.priceMode || "excluded", docPrefix: "PO", notes: doc.notes || null, refDoc: doc.refDoc || null, createdBy: user.id }).returning();
+            for (const item of validItems) await tx.insert(purchaseOrderItems).values({ purchaseOrderId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+            return nd;
+          });
+          logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "purchase_order", entityId: String(result.id), entityName: poNo }).catch(() => {});
+          created.push({ poNo, id: result.id });
+        } catch (e: any) { errors.push({ poNo: doc.poNo || "(auto)", error: e.message }); }
+      }
+      const createdIds = created.map((c: any) => c.id);
+      if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "purchase_order", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+      res.json({ created, skipped, errors, total: documents.length });
+    } catch (err: any) { res.status(500).json({ message: err.message }); }
+  });
+
+  // ===================== PURCHASE REQUEST IMPORT =====================
+  app.get("/api/purchase-requests/import/template", (_req, res) => {
+    const headers = ["α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú","α╕ºα╕▒α╕Öα╕¬α╣êα╕çα╕éα╕¡α╕ç","α╕úα╕½α╕▒α╕¬α╕£α╕╣α╣ëα╕éα╕▓α╕ó","α╕èα╕╖α╣êα╕¡α╕£α╕╣α╣ëα╕éα╕▓α╕ó","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕£α╕╣α╣ëα╕éα╕▓α╕ó","α╕¬α╕▓α╕éα╕▓","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î","α╕¡α╕╡α╣Çα╕íα╕Ñ","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö","α╕êα╕│α╕Öα╕ºα╕Ö","α╕½α╕Öα╣êα╕ºα╕ó","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç"];
+    const sample1 = ["PR6801001","01/01/2568","15/01/2568","V0001","α╕Üα╕ê. α╕ïα╕▒α╕₧α╕₧α╕Ñα╕▓α╕óα╣Çα╕¡α╕¡α╕úα╣î α╕êα╕│α╕üα╕▒α╕ö","0105600000001","456 α╕û.α╕₧α╕úα╕░α╕úα╕▓α╕í 4 α╕üα╕úα╕╕α╕çα╣Çα╕ùα╕₧α╕»","α╕¬α╕│α╕Öα╕▒α╕üα╕çα╕▓α╕Öα╣âα╕½α╕ìα╣ê","α╕äα╕╕α╕ôα╕¬α╕íα╕½α╕íα╕▓α╕ó","02-987-6543","vendor@example.com","30","P001","α╕ºα╕▒α╕òα╕ûα╕╕α╕öα╕┤α╕Ü A","","100","α╕üα╕┤α╣éα╕Ñα╕üα╕úα╕▒α╕í","500","0","vat7","0","excluded","",""];
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([headers, sample1]);
+    ws["!cols"] = headers.map(() => ({ wch: 16 }));
+    XLSX.utils.book_append_sheet(wb, ws, "α╣âα╕Üα╕éα╕¡α╕ïα╕╖α╣ëα╕¡");
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    res.setHeader("Content-Disposition", 'attachment; filename="template_purchase_requests.xlsx"');
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.send(buf);
+  });
+
+  app.post("/api/purchase-requests/import/preview", requireAuth, requireModule("purchases"), _pimpUpload.single("file"), async (req: any, res) => {
+    try {
+      if (!req.file) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╣äα╕ƒα╕Ñα╣î" });
+      const companyId = Number(req.body.companyId);
+      if (!companyId) return res.status(400).json({ message: "α╕üα╕úα╕╕α╕ôα╕▓α╣Çα╕Ñα╕╖α╕¡α╕üα╕Üα╕úα╕┤α╕⌐α╕▒α╕ù" });
+      const rawRows = _pimpParseFile(req.file.buffer, req.file.originalname);
+      if (!rawRows.length) return res.status(400).json({ message: "α╣äα╕íα╣êα╕₧α╕Üα╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣âα╕Öα╣äα╕ƒα╕Ñα╣î" });
+      if (rawRows.length > 10000) return res.status(400).json({ message: "α╕úα╕¡α╕çα╕úα╕▒α╕Üα╕¬α╕╣α╕çα╕¬α╕╕α╕ö 10,000 α╣üα╕ûα╕ºα╕òα╣êα╕¡α╕äα╕úα╕▒α╣ëα╕ç" });
+      const [companyProducts, companyContacts, existingRows] = await Promise.all([
+        db.select().from(products).where(eq(products.companyId, companyId)),
+        db.select().from(contacts).where(eq(contacts.companyId, companyId)),
+        db.select({ n: purchaseRequests.prNo }).from(purchaseRequests).where(eq(purchaseRequests.companyId, companyId)),
+      ]);
+      const productCodeMap = new Map(companyProducts.filter(p => p.code).map(p => [p.code!, p]));
+      const existingNos = new Set(existingRows.map(e => e.n));
+      const COL_MAP: Record<string,string> = { "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"prNo","α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕ú":"prDate","α╕ºα╕▒α╕Öα╕¬α╣êα╕çα╕éα╕¡α╕ç":"deliveryDate","α╕úα╕½α╕▒α╕¬α╕£α╕╣α╣ëα╕éα╕▓α╕ó":"vendorCode","α╕èα╕╖α╣êα╕¡α╕£α╕╣α╣ëα╕éα╕▓α╕ó":"vendorName","α╣Çα╕Ñα╕éα╕¢α╕úα╕░α╕êα╕│α╕òα╕▒α╕ºα╕£α╕╣α╣ëα╣Çα╕¬α╕╡α╕óα╕áα╕▓α╕⌐α╕╡":"vendorTaxId","α╕ùα╕╡α╣êα╕¡α╕óα╕╣α╣êα╕£α╕╣α╣ëα╕éα╕▓α╕ó":"vendorAddress","α╕¬α╕▓α╕éα╕▓":"branch","α╕£α╕╣α╣ëα╕òα╕┤α╕öα╕òα╣êα╕¡":"contactPerson","α╣éα╕ùα╕úα╕¿α╕▒α╕₧α╕ùα╣î":"contactPhone","α╕¡α╕╡α╣Çα╕íα╕Ñ":"contactEmail","α╣Çα╕äα╕úα╕öα╕┤α╕ò(α╕ºα╕▒α╕Ö)":"creditDays","α╕úα╕½α╕▒α╕¬α╕¬α╕┤α╕Öα╕äα╣ëα╕▓":"productCode","α╕èα╕╖α╣êα╕¡α╕¬α╕┤α╕Öα╕äα╣ëα╕▓/α╕Üα╕úα╕┤α╕üα╕▓α╕ú":"productName","α╕úα╕▓α╕óα╕Ñα╕░α╣Çα╕¡α╕╡α╕óα╕ö":"description","α╕êα╕│α╕Öα╕ºα╕Ö":"qty","α╕½α╕Öα╣êα╕ºα╕ó":"unit","α╕úα╕▓α╕äα╕▓α╕òα╣êα╕¡α╕½α╕Öα╣êα╕ºα╕ó":"unitPrice","α╕¬α╣êα╕ºα╕Öα╕Ñα╕ö":"discount","α╕¢α╕úα╕░α╣Çα╕áα╕ù VAT":"vatType","α╕áα╕▓α╕⌐α╕╡α╕½α╕▒α╕ü α╕ô α╕ùα╕╡α╣êα╕êα╣êα╕▓α╕ó":"withholdingTax","α╣éα╕½α╕íα╕öα╕úα╕▓α╕äα╕▓":"priceMode","α╕½α╕íα╕▓α╕óα╣Çα╕½α╕òα╕╕":"notes","α╕¡α╣ëα╕▓α╕çα╕¡α╕┤α╕ç":"refDoc" };
+      const mapped = rawRows.map((row, idx) => { const r: any = { _rowNum: idx + 2 }; for (const [k, v] of Object.entries(COL_MAP)) r[v] = row[k] !== undefined ? String(row[k]).trim() : ""; return r; });
+      const grouped = new Map<string, any[]>(); let ai = 0;
+      for (const row of mapped) { const k = row.prNo || `__auto_${++ai}`; if (!row.prNo) row.prNo = ""; if (!grouped.has(k)) grouped.set(k, []); grouped.get(k)!.push(row); }
+      const documents: any[] = [];
+      for (const [key, rows] of Array.from(grouped.entries())) {
+        const first = rows[0];
+        const prDate = _pimpParseDateBE(first.prDate), deliveryDate = _pimpParseDateBE(first.deliveryDate);
+        const errors: string[] = [];
+        if (!prDate) errors.push("α╕ºα╕▒α╕Öα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç");
+        if (!first.vendorName) errors.push("α╣äα╕íα╣êα╕íα╕╡α╕èα╕╖α╣êα╕¡α╕£α╕╣α╣ëα╕éα╕▓α╕ó");
+        const isDuplicate = !!(first.prNo && existingNos.has(first.prNo));
+        if (isDuplicate) errors.push("α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│α╣âα╕Öα╕úα╕░α╕Üα╕Ü");
+        const vm = _pimpMatchVendor(first, companyContacts);
+        const { items, subtotal: rawSub } = _pimpBuildItems(rows, productCodeMap);
+        const priceMode = first.priceMode || "excluded", wht = parseFloat(first.withholdingTax) || 0;
+        const { vatAmount, subtotal, totalAmount } = _pimpComputeVat(items, rawSub, priceMode, wht);
+        documents.push({ key, prNo: first.prNo || "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)", prDate: prDate || "", deliveryDate: deliveryDate || "", vendorCode: first.vendorCode, vendorName: first.vendorName, vendorTaxId: first.vendorTaxId, vendorAddress: first.vendorAddress, branch: first.branch, contactPerson: first.contactPerson, contactPhone: first.contactPhone, contactEmail: first.contactEmail, creditDays: parseInt(first.creditDays) || null, notes: first.notes, refDoc: first.refDoc, priceMode, withholdingTax: wht, subtotal, vatAmount, totalAmount, vendorId: vm?.id || null, vendorMatchName: vm ? (vm.name || vm.orgName) : null, items, errors, hasErrors: errors.length > 0 || items.some((i: any) => i.errors.length > 0), isDuplicate });
+      }
+      res.json({ totalRows: rawRows.length, totalDocuments: documents.length, validDocuments: documents.filter(d => !d.hasErrors).length, invalidDocuments: documents.filter(d => d.hasErrors).length, documents });
+    } catch (err: any) { res.status(500).json({ message: err.message }); }
+  });
+
+  app.post("/api/purchase-requests/import/create", requireAuth, requireModule("purchases"), async (req, res) => {
+    try {
+      if (!(await checkDocumentLimit(req, res))) return;
+      const user = req.user as any;
+      const { companyId, documents } = req.body;
+      if (!companyId || !Array.isArray(documents)) return res.status(400).json({ message: "α╕éα╣ëα╕¡α╕íα╕╣α╕Ñα╣äα╕íα╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" });
+      const created: any[] = [], skipped: any[] = [], errors: any[] = [];
+      for (const doc of documents) {
+        try {
+          if (doc.prNo && doc.prNo !== "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") {
+            const dup = await db.select({ id: purchaseRequests.id }).from(purchaseRequests).where(and(eq(purchaseRequests.companyId, companyId), eq(purchaseRequests.prNo, doc.prNo)));
+            if (dup.length > 0) { skipped.push({ prNo: doc.prNo, reason: "α╣Çα╕Ñα╕éα╕ùα╕╡α╣êα╣Çα╕¡α╕üα╕¬α╕▓α╕úα╕ïα╣ëα╕│" }); continue; }
+          }
+          let prNo = doc.prNo;
+          if (!prNo || prNo === "(α╕¬α╕úα╣ëα╕▓α╕çα╕¡α╕▒α╕òα╣éα╕Öα╕íα╕▒α╕òα╕┤)") prNo = await getNextDocNo(companyId, "PR", purchaseRequests, purchaseRequests.prNo, purchaseRequests.companyId, doc.prDate);
+          const validItems = (doc.items || []).filter((i: any) => i.productName && (parseFloat(i.qty) || 0) > 0 && (parseFloat(i.unitPrice) || 0) > 0);
+          if (!validItems.length) { errors.push({ prNo, error: "α╣äα╕íα╣êα╕íα╕╡α╕úα╕▓α╕óα╕üα╕▓α╕úα╕ùα╕╡α╣êα╕ûα╕╣α╕üα╕òα╣ëα╕¡α╕ç" }); continue; }
+          const result = await db.transaction(async (tx) => {
+            const [nd] = await tx.insert(purchaseRequests).values({ companyId, prNo, prDate: doc.prDate, deliveryDate: doc.deliveryDate || null, vendorId: doc.vendorId ? Number(doc.vendorId) : null, vendorCode: doc.vendorCode || null, vendorName: doc.vendorName, vendorAddress: doc.vendorAddress || null, vendorTaxId: doc.vendorTaxId || null, branch: doc.branch || null, contactPerson: doc.contactPerson || null, contactPhone: doc.contactPhone || null, contactEmail: doc.contactEmail || null, creditDays: doc.creditDays ? Number(doc.creditDays) : null, subtotal: String(doc.subtotal || "0"), discountAmount: "0", vatAmount: String(doc.vatAmount || "0"), totalAmount: String(doc.totalAmount || "0"), withholdingTax: String(doc.withholdingTax || "0"), status: "draft", priceMode: doc.priceMode || "excluded", docPrefix: "PR", notes: doc.notes || null, refDoc: doc.refDoc || null, createdBy: user.id }).returning();
+            for (const item of validItems) await tx.insert(purchaseRequestItems).values({ purchaseRequestId: nd.id, productId: item.productId ? Number(item.productId) : null, productCode: item.productCode || null, productName: item.productName, description: item.description || null, qty: String(item.qty || "1"), unit: item.unit || "α╕èα╕┤α╣ëα╕Ö", unitPrice: String(item.unitPrice || "0"), discount: String(item.discount || "0"), discountType: "amount", total: String(item.total || "0"), vatType: item.vatType || "vat7" });
+            return nd;
+          });
+          logActivity({ companyId, userId: user.id, userName: user.username, action: "create", entityType: "purchase_request", entityId: String(result.id), entityName: prNo }).catch(() => {});
+          created.push({ prNo, id: result.id });
+        } catch (e: any) { errors.push({ prNo: doc.prNo || "(auto)", error: e.message }); }
+      }
+      const createdIds = created.map((c: any) => c.id);
+      if (createdIds.length > 0) { const [b] = await db.insert(documentImportBatches).values({ companyId, docType: "purchase_request", totalCreated: createdIds.length, totalSkipped: skipped.length, totalErrors: errors.length, createdDocIds: JSON.stringify(createdIds), createdBy: user.id }).returning(); return res.json({ created, skipped, errors, total: documents.length, batchId: b.id }); }
+      res.json({ created, skipped, errors, total: documents.length });
+    } catch (err: any) { res.status(500).json({ message: err.message }); }
+  });
+
 
 }

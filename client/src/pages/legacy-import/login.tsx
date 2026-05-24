@@ -49,7 +49,7 @@ export default function LegacyLoginPage() {
             <FolderArchive className="h-6 w-6" />
           </div>
           <div>
-            <h1 className="text-lg font-bold text-white">TRCloud Archive</h1>
+            <h1 className="text-lg font-bold text-white">คลังข้อมูลเดิม</h1>
             <p className="text-xs text-white/70">Legacy Data Viewer</p>
           </div>
         </div>

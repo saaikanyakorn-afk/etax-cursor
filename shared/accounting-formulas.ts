@@ -22,6 +22,7 @@ export const CHART_TO_BUSINESS_TYPE: Record<string, BusinessType> = {
   ecommerce: "ecommerce",
   service: "service",
   accounting: "accounting",
+  accounting_firm: "accounting",
   trading: "trading",
   restaurant: "restaurant",
   gas_station: "mixed",
@@ -1223,6 +1224,104 @@ export const DEFAULT_FORMULAS: DefaultFormulaTemplate[] = [
       { accountCode: "1001000", accountName: "เงินสด", direction: "debit", sortOrder: 1 },
       { accountCode: "5253000", accountName: "ค่าบริการ TikTok Shop", direction: "credit", sortOrder: 2 },
       { accountCode: "1432000", accountName: "ภาษีซื้อ", direction: "credit", sortOrder: 3 },
+    ],
+  },
+
+  // ============================================
+  // RESTAURANT — หลัก (เอกสารทั่วไป / POS / บันทึกอัตโนมัติ)
+  // ============================================
+  {
+    documentType: "invoice",
+    businessType: "restaurant",
+    name: "Restaurant Invoice",
+    nameTh: "ใบแจ้งหนี้ (ร้านอาหาร)",
+    description: "เรียกเก็บค่าอาหาร — ภาษีขายยังไม่ถึงกำหนด",
+    lines: [
+      { accountCode: "1201000", accountName: "ลูกหนี้การค้า - ในประเทศ", direction: "debit", sortOrder: 1 },
+      { accountCode: "4021000", accountName: "รายได้ขายอาหาร (ทานที่ร้าน)", direction: "credit", sortOrder: 2 },
+      { accountCode: "2342000", accountName: "ภาษีขายยังไม่ถึงกำหนด", direction: "credit", sortOrder: 3 },
+    ],
+  },
+  {
+    documentType: "tax_invoice",
+    businessType: "restaurant",
+    name: "Restaurant Tax Invoice",
+    nameTh: "ใบกำกับภาษี (ร้านอาหาร — ทั่วไป)",
+    description: "ขายอาหารทั่วไป — รับเงินสด/โอน",
+    lines: [
+      { accountCode: "1001000", accountName: "เงินสด", direction: "debit", sortOrder: 1 },
+      { accountCode: "4021000", accountName: "รายได้ขายอาหาร (ทานที่ร้าน)", direction: "credit", sortOrder: 2 },
+      { accountCode: "2341000", accountName: "ภาษีขาย", direction: "credit", sortOrder: 3 },
+    ],
+  },
+  {
+    documentType: "receipt",
+    businessType: "restaurant",
+    name: "Restaurant Receipt",
+    nameTh: "ใบเสร็จรับเงิน (ร้านอาหาร)",
+    description: "รับชำระค่าอาหาร",
+    lines: [
+      { accountCode: "1001000", accountName: "เงินสด", direction: "debit", sortOrder: 1 },
+      { accountCode: "1201000", accountName: "ลูกหนี้การค้า - ในประเทศ", direction: "credit", sortOrder: 2 },
+    ],
+  },
+  {
+    documentType: "purchase",
+    businessType: "restaurant",
+    name: "Restaurant Purchase",
+    nameTh: "บันทึกซื้อวัตถุดิบ/ค่าใช้จ่ายร้านอาหาร",
+    description: "ซื้อวัตถุดิบหรือค่าใช้จ่ายร้านอาหาร",
+    lines: [
+      { accountCode: "5101000", accountName: "ต้นทุนอาหาร", direction: "debit", sortOrder: 1 },
+      { accountCode: "1432000", accountName: "ภาษีซื้อ", direction: "debit", sortOrder: 2 },
+      { accountCode: "2101000", accountName: "เจ้าหนี้การค้า - ในประเทศ", direction: "credit", sortOrder: 3 },
+    ],
+  },
+  {
+    documentType: "payment",
+    businessType: "restaurant",
+    name: "Restaurant Payment",
+    nameTh: "ใบสำคัญจ่าย (ร้านอาหาร)",
+    description: "จ่ายชำระผู้ขาย/ค่าใช้จ่าย",
+    lines: [
+      { accountCode: "2101000", accountName: "เจ้าหนี้การค้า - ในประเทศ", direction: "debit", sortOrder: 1 },
+      { accountCode: "1001000", accountName: "เงินสด", direction: "credit", sortOrder: 2 },
+    ],
+  },
+  {
+    documentType: "deposit",
+    businessType: "restaurant",
+    name: "Restaurant Deposit",
+    nameTh: "รับเงินมัดจำ (ร้านอาหาร)",
+    description: "รับเงินมัดจำจองโต๊ะ/จัดเลี้ยง",
+    lines: [
+      { accountCode: "1001000", accountName: "เงินสด", direction: "debit", sortOrder: 1 },
+      { accountCode: "2331000", accountName: "รายได้รับล่วงหน้า", direction: "credit", sortOrder: 2 },
+      { accountCode: "2341000", accountName: "ภาษีขาย", direction: "credit", sortOrder: 3 },
+    ],
+  },
+  {
+    documentType: "credit_note",
+    businessType: "restaurant",
+    name: "Restaurant Credit Note",
+    nameTh: "ใบลดหนี้ขาย (ร้านอาหาร)",
+    description: "ลดหนี้ขาย — กลับรายได้และภาษีขาย",
+    lines: [
+      { accountCode: "4021000", accountName: "รายได้ขายอาหาร (ทานที่ร้าน)", direction: "debit", sortOrder: 1 },
+      { accountCode: "2341000", accountName: "ภาษีขาย", direction: "debit", sortOrder: 2 },
+      { accountCode: "1201000", accountName: "ลูกหนี้การค้า - ในประเทศ", direction: "credit", sortOrder: 3 },
+    ],
+  },
+  {
+    documentType: "purchase_deposit",
+    businessType: "restaurant",
+    name: "Restaurant Purchase Deposit",
+    nameTh: "จ่ายเงินมัดจำ (ร้านอาหาร)",
+    description: "จ่ายมัดจำผู้ขายวัตถุดิบ",
+    lines: [
+      { accountCode: "1403000", accountName: "เงินมัดจำจ่ายล่วงหน้า", direction: "debit", sortOrder: 1 },
+      { accountCode: "1432000", accountName: "ภาษีซื้อ", direction: "debit", sortOrder: 2 },
+      { accountCode: "1001000", accountName: "เงินสด", direction: "credit", sortOrder: 3 },
     ],
   },
 

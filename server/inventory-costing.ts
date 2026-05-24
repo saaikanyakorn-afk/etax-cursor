@@ -406,12 +406,16 @@ export async function getStockCardWithCost(
   productId: number,
   method: CostingMethod,
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  warehouseId?: number | null,
 ): Promise<{ movements: MovementWithCost[]; balanceBF?: { qty: number; value: number; unitCost: number } }> {
   const conditions: any[] = [
     eq(stockMovements.companyId, companyId),
     eq(stockMovements.productId, productId),
   ];
+  if (warehouseId != null && !Number.isNaN(warehouseId)) {
+    conditions.push(eq(stockMovements.warehouseId, warehouseId));
+  }
 
   const allMovements = await db.select().from(stockMovements)
     .where(and(...conditions))

@@ -13,13 +13,14 @@ import { useShowMore } from "@/hooks/use-show-more";
 import {
   Search, Plus, FileText, Edit2, Trash2, Eye, ChevronRight,
   CheckCircle2, Clock, Send, AlertCircle, Minus, Phone, Mail, Download, Upload,
-  DollarSign, AlertTriangle, XCircle, CreditCard, Copy, FileOutput, MoreHorizontal, Link2, MessageSquare, Printer,
+  DollarSign, AlertTriangle, XCircle, CreditCard, Copy, FileOutput, MoreHorizontal, Link2, MessageSquare, Printer, MailCheck,
   BookOpen, ExternalLink, Calendar as CalendarIcon, Paperclip, FileDown, Check
 } from "lucide-react";
 import { useBulkDelete } from "@/hooks/use-bulk-delete";
 import { BulkDeleteButton, BulkDeleteConfirmDialog, SelectAllCheckbox, RowCheckbox } from "@/components/bulk-delete-bar";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import LineSendDialog from "@/components/line-send-dialog";
+import SendEmailDialog from "@/components/send-email-dialog";
 import JournalViewDialog from "@/components/journal-view-dialog";
 import RelatedDocsDialog from "@/components/related-docs-dialog";
 import AttachmentViewDialog from "@/components/attachment-view-dialog";
@@ -38,7 +39,6 @@ import { useDateSettings } from "@/hooks/use-date-settings";
 import type { Invoice } from "@shared/schema";
 import ListExportButton from "@/components/list-export-button";
 import { parseAttachedUrl } from "@/components/multi-file-attachment";
-import DocStatusBadge from "@/components/doc-status-badge";
 
 const STATUS_MAP: Record<string, { label: string; color: string; icon: any }> = {
   draft: { label: "ร่าง", color: "bg-slate-100 text-slate-700 border-slate-200", icon: Clock },
@@ -93,13 +93,14 @@ export default function InvoiceList() {
 
   const [searchText, setSearchText] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("search") || "";
+    return params.get("search") || params.get("invoiceNo") || "";
   });
   const [expandedRows, setExpandedRows] = useState<Set<number>>(new Set());
   const [relatedDoc, setRelatedDoc] = useState<{ open: boolean; id: number; docNo: string } | null>(null);
   const [journalDoc, setJournalDoc] = useState<{ open: boolean; id: number } | null>(null);
   const [attachDoc, setAttachDoc] = useState<{ open: boolean; attachedUrl: string; docNo: string } | null>(null);
   const [lineDialog, setLineDialog] = useState<{ open: boolean; url: string; docNo: string; customerName: string }>({ open: false, url: "", docNo: "", customerName: "" });
+  const [emailDialog, setEmailDialog] = useState<{ open: boolean; id: number; email: string; docNo: string; customerName: string } | null>(null);
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterBranch, setFilterBranch] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
@@ -213,8 +214,8 @@ export default function InvoiceList() {
     const grossTotal = (subtotal + vatAmt) > 0 ? subtotal + vatAmt : total;
     const paidAmount = parseFloat(String(inv.paidAmount || 0));
     if (grossTotal > 0 && paidAmount >= grossTotal) return "paid";
-    if (total > 0 && paidAmount > total) return "overpaid";
     if (inv.paymentStatus === "paid" || inv.status === "paid") return "paid";
+    if (total > 0 && paidAmount > total) return "overpaid";
     if (inv.status === "partially_paid" || inv.paymentStatus === "partial") {
       const isOverdue = inv.dueDate && new Date(inv.dueDate) < new Date(new Date().toDateString());
       return isOverdue ? "partial_overdue" : "partial";
@@ -389,8 +390,11 @@ export default function InvoiceList() {
                 </TableHeader>
                 <TableBody>
                   {visibleItems.map((inv: any, idx: number) => {
+                    const st = STATUS_MAP[inv.status] || { label: inv.status || "ไม่ทราบ", color: "bg-gray-100 text-gray-600 border-gray-200", icon: AlertCircle };
+                    const StIcon = st.icon;
                     const isExpanded = expandedRows.has(inv.id);
                     const paymentStatus = getPaymentStatus(inv);
+                    const ps = PAYMENT_STATUS_MAP[paymentStatus] || { label: paymentStatus || "ไม่ทราบ", color: "bg-gray-100 text-gray-600 border-gray-200" };
                     return (
                       <Fragment key={inv.id}>
                         <TableRow data-testid={`row-invoice-${inv.id}`} className={`hover:bg-slate-50/50 border-b align-top ${bulk.selectedIds.has(inv.id) ? "bg-red-50/50" : ""}`}>
@@ -487,7 +491,9 @@ export default function InvoiceList() {
                             })()}
                           </TableCell>
                           <TableCell className="text-center pt-3">
-                            <DocStatusBadge status={paymentStatus} kind="payment" className="text-xs py-0.5 px-2.5 font-normal h-6" />
+                            <Badge data-testid={`badge-payment-${inv.id}`} className={`${ps.color} border text-xs py-0.5 px-2.5 font-normal h-6`}>
+                              {ps.label}
+                            </Badge>
                           </TableCell>
                           <TableCell className="pt-3">
                             <DropdownMenu>
@@ -531,6 +537,9 @@ export default function InvoiceList() {
                                   } catch {}
                                 }} className="flex gap-2 text-green-600">
                                   <MessageSquare className="h-3.5 w-3.5" /> ส่งผ่าน LINE
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => setEmailDialog({ open: true, id: inv.id, email: "", docNo: inv.invoiceNo, customerName: inv.customerName || "" })} className="flex gap-2" style={{ color: "var(--theme-primary)" }}>
+                                  <MailCheck className="h-3.5 w-3.5" /> ส่งอีเมล
                                 </DropdownMenuItem>
                                 <DropdownMenuItem onClick={async () => {
                                   try {
@@ -657,6 +666,21 @@ export default function InvoiceList() {
         <AttachmentViewDialog open={attachDoc.open} onOpenChange={(open) => { if (!open) setAttachDoc(null); }} attachedUrl={attachDoc.attachedUrl} docNo={attachDoc.docNo} />
       )}
       <BulkDeleteConfirmDialog open={bulk.showConfirm} onOpenChange={bulk.setShowConfirm} count={bulk.selectedIds.size} docLabel="ใบแจ้งหนี้" onConfirm={bulk.confirmDelete} />
+      {emailDialog && (
+        <SendEmailDialog
+          open={emailDialog.open}
+          onOpenChange={(open) => { if (!open) setEmailDialog(null); }}
+          defaultEmail={emailDialog.email}
+          docLabel="ใบแจ้งหนี้"
+          docNo={emailDialog.docNo}
+          onConfirm={async (email) => {
+            const res = await apiRequest("POST", `/api/documents/invoice/${emailDialog.id}/send-email`, { recipientEmail: email, recipientName: emailDialog.customerName });
+            const data = await res.json();
+            toast({ title: data.success !== false ? "ส่งอีเมลสำเร็จ" : "ส่งไม่สำเร็จ", description: data.message, variant: data.success !== false ? ("success" as any) : "destructive" });
+            if (data.success !== false) setEmailDialog(null);
+          }}
+        />
+      )}
     </Layout>
   );
 }
